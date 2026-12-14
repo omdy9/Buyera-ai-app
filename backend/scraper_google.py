@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 load_dotenv()
 
 SERP_API_KEY     = os.getenv("SERP_API_KEY", "")
-NODE_CRAWLER_URL = os.getenv("NODE_CRAWLER_URL", "http://127.0.0.1:5050")
+NODE_CRAWLER_URL = os.getenv("NODE_CRAWLER_URL", "http://127.0.0.1:5050").rstrip("/")
 
 logger = logging.getLogger(__name__)
 

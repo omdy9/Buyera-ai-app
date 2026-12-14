@@ -194,6 +194,8 @@ app.post("/crawl", async (req, res) => {
 // ---- Health check ----
 app.get("/health", (req, res) => res.json({ status: "ok" }));
 
-app.listen(5050, () => {
-  console.log("Node crawler running on http://127.0.0.1:5050");
+const port = process.env.PORT || 5050;
+
+app.listen(port, () => {
+  console.log(`Node crawler running on port ${port}`);
 });
