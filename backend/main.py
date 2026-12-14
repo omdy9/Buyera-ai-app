@@ -510,7 +510,7 @@ def health_check():
     try:
         import requests as _r
         r = _r.get(
-            f"{os.getenv('NODE_CRAWLER_URL','http://127.0.0.1:5050')}/health",
+            f"{os.getenv('NODE_CRAWLER_URL', 'http://127.0.0.1:5050').rstrip('/')}/health",
             timeout=3,
         )
         results["node_crawler"] = {"status": "ok" if r.status_code == 200 else f"HTTP {r.status_code}"}
