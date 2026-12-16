@@ -4,6 +4,7 @@ backend/main.py  –  v3  (per-user lead isolation)
 """
 
 from datetime import datetime
+import os
 from urllib.parse import urlparse
 import threading
 import uuid
@@ -112,11 +113,13 @@ def ensure_indexes():
     except Exception as exc:
         logger.warning("Index creation skipped: %s", exc)
 
-    # Start keep-alive ping (prevents Render free tier sleep)
-    try:
-        start_keep_alive()
-    except Exception as e:
-        logger.warning("Keep-alive failed to start: %s", e)
+    # Render uses this ping to avoid sleeping. Vercel functions are serverless,
+    # so a permanent keep-alive thread must not be started there.
+    if os.getenv("VERCEL") != "1":
+        try:
+            start_keep_alive()
+        except Exception as e:
+            logger.warning("Keep-alive failed to start: %s", e)
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +519,10 @@ def health_check():
         results["node_crawler"] = {"status": "ok" if r.status_code == 200 else f"HTTP {r.status_code}"}
     except Exception as e:
         results["node_crawler"] = {"status": "unreachable", "detail": str(e)}
+
+    results["firecrawl"] = {
+        "configured": bool(os.getenv("FIRECRAWL_API_KEY", "").strip())
+    }
 
     return results
 

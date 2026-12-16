@@ -17,6 +17,11 @@ import requests
 from bs4 import BeautifulSoup
 from serpapi import GoogleSearch
 from dotenv import load_dotenv
+
+try:
+    from .firecrawl_client import scrape_website as firecrawl_scrape
+except ImportError:
+    from firecrawl_client import scrape_website as firecrawl_scrape
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -285,25 +290,44 @@ def deep_crawl(website: str, query: str = "") -> dict:
     emails   = set()
     phones   = set()
 
-    # Try Node crawler first
-    node_ok = False
+    # Firecrawl first: handles JavaScript-rendered pages and returns clean content.
+    # If the API key is missing or the request fails, retain the existing crawlers as fallback.
+    firecrawl_ok = False
     try:
-        resp = requests.post(f"{NODE_CRAWLER_URL}/crawl",
-                             json={"url": website}, timeout=15)
-        if resp.status_code == 200:
-            d = resp.json()
-            all_text += " " + d.get("content", "")
-            all_html += d.get("html", "")
-            if d.get("email"):
-                emails.add(d["email"])
-            if d.get("phone"):
-                phones.add(d["phone"])
-            node_ok = True
-    except Exception:
-        pass
+        firecrawl_data = firecrawl_scrape(website)
+        if firecrawl_data:
+            firecrawl_text = firecrawl_data.get("content", "")
+            firecrawl_html = firecrawl_data.get("html", "")
+            all_text += " " + firecrawl_text
+            all_html += firecrawl_html
+            emails.update(EMAIL_RE.findall(firecrawl_text))
+            phones.update(m.group().strip() for m in PHONE_RE.finditer(firecrawl_text))
+            firecrawl_ok = bool(firecrawl_text or firecrawl_html)
+            if firecrawl_ok:
+                logger.info("Firecrawl successfully scraped %s", website)
+    except Exception as exc:
+        logger.warning("Firecrawl failed for %s: %s — using fallback crawler", website, exc)
 
-    # BS4 crawl of key pages
-    paths = CRAWL_PATHS[:6] if node_ok else CRAWL_PATHS
+    # Keep the Node crawler as a fallback when Firecrawl is unavailable.
+    node_ok = False
+    if not firecrawl_ok:
+        try:
+            resp = requests.post(f"{NODE_CRAWLER_URL}/crawl",
+                                 json={"url": website}, timeout=15)
+            if resp.status_code == 200:
+                d = resp.json()
+                all_text += " " + d.get("content", "")
+                all_html += d.get("html", "")
+                if d.get("email"):
+                    emails.add(d["email"])
+                if d.get("phone"):
+                    phones.add(d["phone"])
+                node_ok = True
+        except Exception:
+            pass
+
+    # BS4 still enriches the important sub-pages after the primary crawl.
+    paths = CRAWL_PATHS[1:] if firecrawl_ok else (CRAWL_PATHS[:6] if node_ok else CRAWL_PATHS)
 
     def _crawl(path):
         return _fetch_page(base + path if path else base)
@@ -355,6 +379,7 @@ def deep_crawl(website: str, query: str = "") -> dict:
         "certifications":     _detect_certs(all_text),
         "export_markets":     _detect_exports(all_text),
         "active_website":     website,
+        "crawl_provider":      "firecrawl" if firecrawl_ok else ("node" if node_ok else "requests"),
         "linkedin_url":       social.get("linkedin", ""),
         "twitter_url":        social.get("twitter", ""),
         "facebook_url":       social.get("facebook", ""),

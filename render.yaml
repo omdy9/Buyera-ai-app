@@ -20,6 +20,8 @@ services:
         sync: false
       - key: GROK_API_KEY
         sync: false
+      - key: FIRECRAWL_API_KEY
+        sync: false
       - key: OPENROUTER_API_KEY
         sync: false
       - key: TOKEN_SECRET
