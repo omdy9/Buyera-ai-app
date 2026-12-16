@@ -1,14 +1,15 @@
 # Deploying Buyera's FastAPI backend to Vercel
 
-This repository's root `main.py` exports the FastAPI application. The root
-`requirements.txt` installs the backend dependencies, and `vercel.json`
-contains the function configuration.
+The Vercel entrypoint is `api/index.py`, which exports the existing FastAPI
+application from `backend.main`. The root `requirements.txt` installs the
+backend dependencies, and `vercel.json` routes incoming paths to the ASGI
+application.
 
 ## Deploy
 
 1. Import `omdy9/Buyera-ai-app` into Vercel with the repository root as the
    project root.
-2. Select the Python / FastAPI framework preset if Vercel does not detect it.
+2. Let Vercel detect the Python function in `api/index.py`.
 3. Add the environment variables below in the Vercel project settings.
 4. Deploy, then verify the deployment at `/` and `/docs`.
 
@@ -26,21 +27,19 @@ Optional variables:
   Node crawler and requests/BeautifulSoup crawler.
 - `DEEPSEEK_API_KEY`, `GROK_API_KEY`, `OPENROUTER_API_KEY` — configure
   whichever LLM providers you use.
-- `LLM_PROVIDER` — defaults to `deepseek` in the existing Render blueprint.
 
-## What this Vercel configuration does not deploy
+## Important deployment boundary
 
-- The `ui/` folder is a Streamlit application. Vercel's FastAPI deployment
-  does not host that Streamlit UI; deploy it separately and set its
+- The `ui/` folder is a Streamlit application. This Vercel configuration
+  deploys the FastAPI backend only; deploy Streamlit separately and set its
   `BACKEND_URL` secret/environment variable to the Vercel API URL.
 - The `crawler/` folder is a long-running Express worker. Vercel Functions
   do not run it as a persistent sidecar. Firecrawl removes the Node-crawler
-  requirement for the website-scraping portion when `FIRECRAWL_API_KEY`
-  is configured; otherwise the existing fallback crawler needs its own
-  running service.
-- Search and assistant research currently launch daemon threads and keep
-  job state partly in process memory. Serverless functions are not a durable
-  background-worker platform, so those workflows may stop or lose in-memory
+  requirement for website scraping when `FIRECRAWL_API_KEY` is configured;
+  otherwise the existing fallback crawler needs its own running service.
+- Search and assistant research currently launch daemon threads and keep job
+  state partly in process memory. Serverless functions are not a durable
+  background-worker platform, so these workflows may stop or lose in-memory
   status on Vercel. For reliable full-featured lead searches, keep the
   existing Render backend/worker deployment or move jobs to a durable queue
   and shared job store before relying on Vercel in production.
