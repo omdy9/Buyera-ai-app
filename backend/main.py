@@ -187,16 +187,29 @@ def _write_search_state(state_key: str, next_start: int, has_more: bool) -> None
 
 
 def _upsert_job(job_id: str, **fields) -> None:
+    """Update job state in memory (if present) AND always persist to MongoDB.
+
+    Always calls `update_job_fields` so separate `backend.worker` processes
+    (which don't share the API server's in-memory `SEARCH_JOBS`) reliably
+    persist queued -> running -> completed/failed transitions and heartbeats.
+    """
+    fields.setdefault("heartbeat_at", datetime.now(timezone.utc))
+    mem_job = None
     with SEARCH_JOBS_LOCK:
         job = SEARCH_JOBS.get(job_id)
-        if not job:
-            return
-        job.update(fields)
-    # Persist to MongoDB (non-blocking)
+        if job:
+            job.update(fields)
+            mem_job = job
+
     try:
-        save_job(job)
+        update_job_fields(job_id, **fields)
     except Exception:
         pass
+    if mem_job is not None:
+        try:
+            save_job(mem_job)
+        except Exception:
+            pass
 
 
 def _append_job_result(job_id: str, lead_doc: dict) -> None:
@@ -392,8 +405,10 @@ def _run_discovery(
             country_filter = effective_country
 
         lead_docs = []
+        base_idx = saved + linkedin_saved
         for c in companies:
             lead_doc = _build_lead_doc(c, query, country_filter, user_id, search_job_id)
+            lead_doc["result_index"] = base_idx + len(lead_docs)
             lead_docs.append(lead_doc)
             saved += 1
             domain = c.get("domain", "") or _domain_from_url(c.get("website", ""))
@@ -405,6 +420,15 @@ def _run_discovery(
             if search_job_id:
                 for ld in lead_docs:
                     _append_job_result(search_job_id, ld)
+                _upsert_job(
+                    search_job_id,
+                    saved=saved,
+                    linkedin_saved=linkedin_saved,
+                    saved_total=saved + linkedin_saved,
+                    pages_scanned=pages_scanned,
+                    queries_used=queries_used,
+                    candidates_found=candidates_found,
+                )
 
         guard += 1
         if guard >= MAX_SEARCH_PAGES_PER_REQUEST:
@@ -415,6 +439,7 @@ def _run_discovery(
     if not continue_search:
         people = linkedin_discovery(query, country_filter=country_filter)
         linkedin_docs = []
+        base_idx = saved + linkedin_saved
         for p in people:
             ld = {
                 "user_id":        user_id,
@@ -424,7 +449,8 @@ def _run_discovery(
                 "country_filter": country_filter,
                 "searched_query": query,
                 "source":         "linkedin_semantic",
-                "created_at":     datetime.utcnow(),
+                "result_index":   base_idx + len(linkedin_docs),
+                "created_at":     datetime.now(timezone.utc),
             }
             if search_job_id:
                 ld["search_job_id"] = search_job_id
@@ -684,45 +710,102 @@ def start_search(
         "created_at": datetime.now(timezone.utc), "started_at": None, "finished_at": None,
         "saved": 0, "linkedin_saved": 0, "saved_total": 0,
         "has_more": True, "next_start": 0, "pages_scanned": 0,
+        "queries_used": 0, "candidates_found": 0,
         "error": "", "results": [],
     }
+    if JOB_EXECUTION_MODE == "worker":
+        try:
+            from .job_store import jobs_collection as _jcol
+        except ImportError:
+            from job_store import jobs_collection as _jcol
+        if _jcol is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Background job storage (MongoDB) is not configured for worker mode.",
+            )
+        create_job(job)
+        return {"job_id": job_id, "status": "queued", "execution_mode": "worker",
+                "query": query, "continue_search": continue_search, "country_filter": country_filter}
+
     create_job(job)
     with SEARCH_JOBS_LOCK:
         SEARCH_JOBS[job_id] = job
 
-    if JOB_EXECUTION_MODE == "thread":
-        worker = threading.Thread(
-            target=_run_discovery_job,
-            args=(job_id, query, continue_search, scan_all_remaining,
-                  country_filter, trusted_only, user_id, quality_threshold),
-            daemon=True,
-        )
-        worker.start()
-        return {"job_id": job_id, "status": "started", "execution_mode": "thread",
-                "query": query, "continue_search": continue_search, "country_filter": country_filter}
-
-    return {"job_id": job_id, "status": "queued", "execution_mode": "worker",
+    worker = threading.Thread(
+        target=_run_discovery_job,
+        args=(job_id, query, continue_search, scan_all_remaining,
+              country_filter, trusted_only, user_id, quality_threshold),
+        daemon=True,
+    )
+    worker.start()
+    return {"job_id": job_id, "status": "started", "execution_mode": "thread",
             "query": query, "continue_search": continue_search, "country_filter": country_filter}
 
 
+_QUEUED_STALE_SECONDS = max(30, int(os.getenv("JOB_QUEUED_STALE_SECONDS", "120")))
+_RUNNING_STALE_SECONDS = max(120, int(os.getenv("JOB_STALE_MINUTES", "15")) * 60)
+
+
+def _annotate_job_health(payload: dict) -> dict:
+    """Add `elapsed_seconds` and `stale` flags so clients never spin forever."""
+    status = payload.get("status", "")
+    now = datetime.now(timezone.utc)
+    ref = payload.get("heartbeat_at") or payload.get("started_at") or payload.get("created_at")
+    if isinstance(ref, str):
+        try:
+            ref = datetime.fromisoformat(ref.replace("Z", "+00:00"))
+        except Exception:
+            ref = None
+    if isinstance(ref, datetime):
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        elapsed = max(0, int((now - ref).total_seconds()))
+        payload["elapsed_seconds"] = elapsed
+        if status == "queued" and elapsed >= _QUEUED_STALE_SECONDS:
+            payload["stale"] = True
+            payload.setdefault(
+                "warning",
+                "Job has been queued for an extended time. Confirm the background worker is running.",
+            )
+        elif status == "running" and elapsed >= _RUNNING_STALE_SECONDS:
+            payload["stale"] = True
+            payload.setdefault(
+                "warning",
+                "Job heartbeat is stale. The worker may have restarted or timed out.",
+            )
+        else:
+            payload["stale"] = False
+    return payload
+
+
 def _get_job_payload(job_id: str, user: dict) -> dict:
-    """Read job metadata from memory first, then MongoDB (survives restarts/serverless)."""
-    with SEARCH_JOBS_LOCK:
-        mem = SEARCH_JOBS.get(job_id)
-        if mem:
-            if mem.get("user_id") != user["user_id"] and user.get("role") != "admin":
-                raise HTTPException(status_code=403, detail="access denied")
-            payload = {k: v for k, v in mem.items() if k != "results"}
-            payload["results_count"] = len(mem.get("results", []))
-            return payload
+    """Read job metadata. In worker mode MongoDB is authoritative (no stale memory shadow)."""
+    if JOB_EXECUTION_MODE != "worker":
+        with SEARCH_JOBS_LOCK:
+            mem = SEARCH_JOBS.get(job_id)
+            if mem:
+                if mem.get("user_id") != user["user_id"] and user.get("role") != "admin":
+                    raise HTTPException(status_code=403, detail="access denied")
+                payload = {k: v for k, v in mem.items() if k != "results"}
+                payload["results_count"] = len(mem.get("results", []))
+                return _annotate_job_health(payload)
 
     try:
         db_job = load_job_for_user(job_id, user)
     except PermissionError:
         raise HTTPException(status_code=403, detail="access denied")
     if not db_job:
+        # Fallback to memory only if DB didn't have it (e.g. unit tests)
+        with SEARCH_JOBS_LOCK:
+            mem = SEARCH_JOBS.get(job_id)
+            if mem:
+                if mem.get("user_id") != user["user_id"] and user.get("role") != "admin":
+                    raise HTTPException(status_code=403, detail="access denied")
+                payload = {k: v for k, v in mem.items() if k != "results"}
+                payload["results_count"] = len(mem.get("results", []))
+                return _annotate_job_health(payload)
         raise HTTPException(status_code=404, detail="job not found")
-    return db_job
+    return _annotate_job_health(db_job)
 
 
 @app.get("/search/status/{job_id}")
@@ -758,13 +841,15 @@ def search_results(job_id: str, since: int = 0, limit: int = 200,
 @app.get("/search/more-like-this/{job_id}")
 def search_more_like_this(job_id: str, result_index: int, limit: int = 5,
                           user: dict = Depends(get_current_user)):
+    # Enforce ownership for both in-memory and MongoDB jobs
+    _get_job_payload(job_id, user)
+    results = []
     with SEARCH_JOBS_LOCK:
         job = SEARCH_JOBS.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="job not found")
-        if job.get("user_id") != user["user_id"] and user.get("role") != "admin":
-            raise HTTPException(status_code=403, detail="access denied")
-        results = list(job.get("results", []))
+        if job and job.get("results"):
+            results = list(job.get("results", []))
+    if not results:
+        results, _ = load_job_results(job_id, since=0, limit=500)
 
     seed = next(
         (r for r in results if int(r.get("result_index", -1)) == int(result_index)), None)
@@ -844,10 +929,11 @@ def _run_assistant_job(job_id: str, brief: dict, user_id: str) -> None:
         # Persist verified leads the same way normal search results are saved,
         # tagged so they're distinguishable in the UI/DB.
         docs = []
-        for c in result["verified_leads"]:
+        for idx, c in enumerate(result["verified_leads"]):
             doc = _build_lead_doc(c, result["query_used"], brief.get("location", ""),
                                   user_id, search_job_id=job_id)
             doc["source"] = "ai_assistant_verified"
+            doc["result_index"] = idx
             doc["email_verification"] = c.get("email_verification", {})
             doc["phone_verification"] = c.get("phone_verification", {})
             docs.append(doc)
@@ -892,17 +978,27 @@ def assistant_research(body: AssistantResearchRequest,
         "saved_total": 0, "stage": "queued", "stage_detail": {},
         "error": "", "results": [],
     }
+    if JOB_EXECUTION_MODE == "worker":
+        try:
+            from .job_store import jobs_collection as _jcol
+        except ImportError:
+            from job_store import jobs_collection as _jcol
+        if _jcol is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Background job storage (MongoDB) is not configured for worker mode.",
+            )
+        create_job(job)
+        return {"job_id": job_id, "status": "queued", "execution_mode": "worker", "brief": body.brief}
+
     create_job(job)
     with SEARCH_JOBS_LOCK:
         SEARCH_JOBS[job_id] = job
 
-    if JOB_EXECUTION_MODE == "thread":
-        worker = threading.Thread(
-            target=_run_assistant_job, args=(job_id, body.brief, user_id), daemon=True)
-        worker.start()
-        return {"job_id": job_id, "status": "started", "execution_mode": "thread", "brief": body.brief}
-
-    return {"job_id": job_id, "status": "queued", "execution_mode": "worker", "brief": body.brief}
+    worker = threading.Thread(
+        target=_run_assistant_job, args=(job_id, body.brief, user_id), daemon=True)
+    worker.start()
+    return {"job_id": job_id, "status": "started", "execution_mode": "thread", "brief": body.brief}
 
 
 @app.get("/assistant/status/{job_id}")

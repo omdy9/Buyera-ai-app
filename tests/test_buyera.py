@@ -502,6 +502,70 @@ class TestJobStore(unittest.TestCase):
         self.assertEqual(doc["attempts"], 0)
         fake_col.update_one.assert_called_once()
 
+    def test_upsert_job_persists_even_when_not_in_memory(self):
+        """Worker processes do not share SEARCH_JOBS with the API process."""
+        from backend import main as app_main
+        with app_main.SEARCH_JOBS_LOCK:
+            app_main.SEARCH_JOBS.pop("worker_job_1", None)
+        with patch.object(app_main, "update_job_fields") as mock_upd:
+            app_main._upsert_job("worker_job_1", status="completed", saved_total=4)
+        mock_upd.assert_called_once()
+        kwargs = mock_upd.call_args.kwargs
+        self.assertEqual(kwargs["status"], "completed")
+        self.assertEqual(kwargs["saved_total"], 4)
+        self.assertIn("heartbeat_at", kwargs)
+
+    def test_worker_mode_reads_mongodb_over_stale_memory(self):
+        from backend import main as app_main
+        user = {"user_id": "u1", "role": "user"}
+        stale_mem = {"job_id": "jw2", "user_id": "u1", "status": "queued", "results": []}
+        fresh_db = {"job_id": "jw2", "user_id": "u1", "status": "completed", "saved_total": 7}
+        with app_main.SEARCH_JOBS_LOCK:
+            app_main.SEARCH_JOBS["jw2"] = stale_mem
+        try:
+            with patch.object(app_main, "JOB_EXECUTION_MODE", "worker"), \
+                 patch.object(app_main, "load_job_for_user", return_value=fresh_db):
+                payload = app_main._get_job_payload("jw2", user)
+            self.assertEqual(payload["status"], "completed")
+            self.assertEqual(payload["saved_total"], 7)
+        finally:
+            with app_main.SEARCH_JOBS_LOCK:
+                app_main.SEARCH_JOBS.pop("jw2", None)
+
+    def test_annotate_job_health_flags_stale_queued_job(self):
+        from backend import main as app_main
+        old = datetime.now(timezone.utc) - timedelta(minutes=5)
+        info = app_main._annotate_job_health({"status": "queued", "created_at": old})
+        self.assertTrue(info["stale"])
+        self.assertIn("worker", info["warning"].lower())
+
+    def test_start_search_worker_mode_requires_mongodb(self):
+        from backend import main as app_main
+        client = TestClient(app_main.app)
+        user = {"user_id": "user_w1", "username": "alice", "role": "user"}
+        with patch.object(auth, "get_user_by_id", return_value=user), \
+             patch.object(scraper_google, "SERP_API_KEY", "fake"), \
+             patch.object(scraper_google, "GoogleSearch", MagicMock()), \
+             patch.object(app_main, "JOB_EXECUTION_MODE", "worker"), \
+             patch.object(job_store, "jobs_collection", None):
+            resp = client.post(
+                "/search/start",
+                params={"query": "electronics mumbai"},
+                headers={"X-User-Token": auth.create_token("user_w1")},
+            )
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn("MongoDB", resp.json()["detail"])
+
+    def test_run_discovery_job_persists_failure_for_worker(self):
+        from backend import main as app_main
+        with patch.object(app_main, "_run_discovery", side_effect=RuntimeError("SerpApi error: quota exceeded")), \
+             patch.object(app_main, "update_job_fields") as mock_upd:
+            app_main._run_discovery_job("wfail1", "led", False, False, "india", False, "u1", 0)
+        statuses = [c.kwargs.get("status") for c in mock_upd.call_args_list]
+        self.assertIn("running", statuses)
+        self.assertEqual(statuses[-1], "failed")
+        self.assertIn("quota exceeded", mock_upd.call_args_list[-1].kwargs.get("error", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1359,6 +1359,16 @@ if st.session_state.active_job_id:
         sr = _api_get(f"/search/status/{st.session_state.active_job_id}", timeout=20)
         if sr.status_code == 200:
             status = sr.json()
+        elif sr.status_code == 404:
+            st.warning("This search job was not found (it may have expired after a server restart).")
+            st.session_state.active_job_id = ""
+        elif sr.status_code >= 400:
+            try:
+                err_detail = sr.json().get("detail", sr.text)
+            except Exception:
+                err_detail = sr.text
+            st.error(f"Could not check search status: {err_detail}")
+            st.session_state.active_job_id = ""
     except Exception as e:
         st.error(f"Cannot reach server: {e}")
 
@@ -1368,16 +1378,25 @@ if st.session_state.active_job_id:
         pages = status.get("pages_scanned", 0)
 
         if sv in ("running","queued"):
-            st.markdown(
-                '<div class="banner-info">'
-                '<span>⏳</span>'
-                f'<span>Searching — <strong>{saved}</strong> companies found so far'
-                f' · {pages} pages scanned · auto-refreshing every {POLL_SECONDS}s</span>'
-                '</div>',
-                unsafe_allow_html=True)
-            st.progress(min(saved / 50, 1.0))
-            time.sleep(POLL_SECONDS)
-            st.rerun()
+            if status.get("stale"):
+                st.warning(
+                    status.get("warning")
+                    or "This search appears stuck. Please retry or check that the background worker is running."
+                )
+                if st.button("Stop waiting", key="stop_stale_job_btn"):
+                    st.session_state.active_job_id = ""
+                    st.rerun()
+            else:
+                st.markdown(
+                    '<div class="banner-info">'
+                    '<span>⏳</span>'
+                    f'<span>Searching ({sv}) — <strong>{saved}</strong> companies found so far'
+                    f' · {pages} pages scanned · auto-refreshing every {POLL_SECONDS}s</span>'
+                    '</div>',
+                    unsafe_allow_html=True)
+                st.progress(min(saved / 50, 1.0))
+                time.sleep(POLL_SECONDS)
+                st.rerun()
 
         elif sv == "completed":
             jid = status.get("job_id","")
