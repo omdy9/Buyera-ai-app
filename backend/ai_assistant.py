@@ -128,9 +128,7 @@ def generate_next_question(history: list) -> dict:
     history: list of {"question": str, "answer": str, "field": str}
     Returns: {"ready": bool, "question": str, "field": str, "brief_so_far": dict}
     """
-    pname, _ = _get_provider("deepseek")
-    if not pname:
-        pname, _ = _get_provider("openrouter")
+    pname, _ = _get_provider()
     if not pname:
         logger.info("No LLM provider available — using fixed question checklist")
         return _fallback_next_question(history)
@@ -177,19 +175,29 @@ def build_search_query(brief: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def _verify_contact_strict(company: dict) -> dict:
-    """
-    Run email + phone verification. Returns the verification results
-    and a single boolean: did this lead pass the strict gate?
-    Gate: email deliverable (score >= 70) AND phone valid.
+    """Run honest email + phone verification.
+
+    Passes when email is either `Provider verified` or `Domain/MX valid` (with clear
+    status disclosure — never labeled mailbox-verified unless a provider verified it)
+    AND phone is either `Carrier/line verified` or `Format valid`.
     """
     email = company.get("email", "")
     phone = company.get("phone", "")
+    source_url = company.get("active_website") or company.get("website") or ""
 
-    email_result = verify_email(email) if email else {"score": 0, "verdict": "missing"}
-    phone_result = verify_phone(phone) if phone else {"score": 0, "verdict": "missing"}
+    email_result = (
+        verify_email(email, source_url=source_url)
+        if email
+        else {"score": 0, "status": "Not checked", "verdict": "missing"}
+    )
+    phone_result = (
+        verify_phone(phone, source_url=source_url)
+        if phone
+        else {"score": 0, "status": "Not checked", "verdict": "missing"}
+    )
 
-    email_ok = email_result.get("score", 0) >= 70
-    phone_ok = phone_result.get("verdict") == "valid"
+    email_ok = email_result.get("status") in ("Provider verified", "Domain/MX valid")
+    phone_ok = phone_result.get("status") in ("Carrier/line verified", "Format valid")
 
     return {
         "email_verification": email_result,
@@ -201,14 +209,25 @@ def _verify_contact_strict(company: dict) -> dict:
 def _enrich_compliance(company: dict) -> dict:
     try:
         compliance = check_company_compliance(
-            company.get("company", ""), company.get("website", ""))
+            company.get("company", ""),
+            company.get("website", ""),
+            industry=company.get("industry_detected", ""),
+            channel_type=company.get("channel_type", ""),
+            products=company.get("products") if isinstance(company.get("products"), list) else [],
+            country=company.get("country_detected", "India") or "India",
+        )
         company["compliance_gaps"]  = compliance.get("compliance_gaps", [])
-        company["compliance_score"] = compliance.get("compliance_score", 1.0)
+        company["opportunities"]    = compliance.get("opportunities", [])
+        company["compliance_score"] = compliance.get("compliance_score", 0.0)
         mca = compliance.get("mca", {})
         company["bis_certified"]  = compliance.get("bis", {}).get("certified")
         company["gst_registered"] = compliance.get("gst", {}).get("registered")
         company["iec_found"]      = compliance.get("dgft", {}).get("iec_found")
         company["mca_active"]     = mca.get("active")
+        company["bis_status"]     = compliance.get("bis", {}).get("status", "Not checked")
+        company["gst_status"]     = compliance.get("gst", {}).get("status", "Not checked")
+        company["dgft_status"]    = compliance.get("dgft", {}).get("status", "Not checked")
+        company["mca_status"]     = mca.get("status", "Not checked")
     except Exception as exc:
         logger.warning("Compliance check failed for %s: %s", company.get("company"), exc)
     return company

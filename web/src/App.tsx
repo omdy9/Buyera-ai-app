@@ -118,11 +118,12 @@ export default function App() {
 
     (async () => {
       try {
-        const recent = await apiRequest<{ jobs?: SearchJobStatus[] }>("/jobs/recent", {
+        const recent = await apiRequest<SearchJobStatus[] | { jobs?: SearchJobStatus[] }>("/jobs/recent", {
           token,
           timeoutMs: 12000,
         });
-        const running = (recent?.jobs || []).find(
+        const list = Array.isArray(recent) ? recent : recent?.jobs || [];
+        const running = list.find(
           (j) => j.status === "running" || j.status === "queued"
         );
         if (running?.job_id) {
@@ -177,10 +178,24 @@ export default function App() {
     };
   }, [token, activeJobId, fetchLeads, showToast]);
 
-  const companyLeads = useMemo(
-    () => rawLeads.filter((l) => l.source !== "linkedin_semantic"),
-    [rawLeads]
-  );
+  const companyLeads = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Lead[] = [];
+    for (const l of rawLeads) {
+      if (l.source === "linkedin_semantic") continue;
+      const key =
+        safe(l.website || l.active_website)
+          .toLowerCase()
+          .replace(/^https?:\/\//, "")
+          .replace(/^www\./, "")
+          .split("/")[0] ||
+        safe(l.company).toLowerCase();
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      out.push(l);
+    }
+    return out;
+  }, [rawLeads]);
   const linkedinLeads = useMemo(
     () => rawLeads.filter((l) => l.source === "linkedin_semantic"),
     [rawLeads]

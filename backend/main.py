@@ -3,23 +3,38 @@ backend/main.py  –  v3  (per-user lead isolation)
 ==================================================
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 import os
+import re
 from urllib.parse import urlparse
 import threading
 import uuid
 import logging
 
-from fastapi import FastAPI, HTTPException, Depends, Header
+from fastapi import FastAPI, HTTPException, Depends, Header, Request
 from pydantic import BaseModel
 
-# Keep-alive + job persistence
+# Keep-alive + durable job persistence
 try:
     from keep_alive import start_keep_alive
-    from job_store  import save_job, load_job, load_recent_jobs
+    from job_store  import (
+        create_job, save_job, load_job, load_job_for_user,
+        load_job_results, load_recent_jobs, update_job_fields,
+    )
+    from security   import (
+        SlidingWindowRateLimiter, parse_cors_origins,
+        sanitize_error, validate_public_url,
+    )
 except ImportError:
     from .keep_alive import start_keep_alive
-    from .job_store  import save_job, load_job, load_recent_jobs
+    from .job_store  import (
+        create_job, save_job, load_job, load_job_for_user,
+        load_job_results, load_recent_jobs, update_job_fields,
+    )
+    from .security   import (
+        SlidingWindowRateLimiter, parse_cors_origins,
+        sanitize_error, validate_public_url,
+    )
 
 # AI Assistant module
 try:
@@ -28,19 +43,19 @@ except ImportError:
     from .ai_assistant import generate_next_question, run_verified_research
 
 if __package__:
-    from .database import leads_collection, search_state_collection
+    from .database import leads_collection, search_state_collection, init_indexes
     from .nlp import extract_fields, score_match, semantic_similarity
     from .scraper_google import google_search, linkedin_discovery
     from .auth import (
-        register_user, login_user, get_current_user,
+        register_user, login_user, get_current_user, require_admin,
         get_optional_user, create_token,
     )
 else:
-    from database import leads_collection, search_state_collection
+    from database import leads_collection, search_state_collection, init_indexes
     from nlp import extract_fields, score_match, semantic_similarity
     from scraper_google import google_search, linkedin_discovery
     from auth import (
-        register_user, login_user, get_current_user,
+        register_user, login_user, get_current_user, require_admin,
         get_optional_user, create_token,
     )
 
@@ -48,18 +63,28 @@ app = FastAPI(title="Global B2B Lead Discovery API")
 
 from fastapi.middleware.cors import CORSMiddleware
 
+_ALLOWED_ORIGINS = parse_cors_origins(os.getenv("CORS_ORIGINS"))
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-User-Token", "Authorization"],
 )
 logger = logging.getLogger("uvicorn.error")
 
-DEFAULT_BATCH_RESULTS        = 10
-MAX_SEARCH_PAGES_PER_REQUEST = 100
+_LOGIN_LIMITER    = SlidingWindowRateLimiter(max_requests=10, window_seconds=60)
+_REGISTER_LIMITER = SlidingWindowRateLimiter(max_requests=5, window_seconds=300)
+
+DEFAULT_BATCH_RESULTS        = int(os.getenv("DEFAULT_BATCH_RESULTS", "10"))
+MAX_SEARCH_PAGES_PER_REQUEST = int(os.getenv("MAX_SEARCH_PAGES_PER_REQUEST", "10"))
 MAX_JOBS_IN_MEMORY           = 200
+# "thread" runs jobs in-process (single Render service / local dev).
+# "worker" only enqueues to MongoDB for `python -m backend.worker` (recommended for Render worker / Vercel).
+JOB_EXECUTION_MODE = os.getenv(
+    "JOB_EXECUTION_MODE",
+    "worker" if os.getenv("VERCEL") == "1" else "thread",
+).strip().lower()
 
 SEARCH_JOBS: dict = {}
 SEARCH_JOBS_LOCK  = threading.Lock()
@@ -87,45 +112,14 @@ class LoginRequest(BaseModel):
 
 @app.on_event("startup")
 def ensure_indexes():
-    # Drop ALL old conflicting indexes first
-    for idx in ["query_1", "user_id_1_query_1"]:
-        try:
-            search_state_collection.drop_index(idx)
-            logger.info("Dropped old index: %s", idx)
-        except Exception:
-            pass  # already gone, fine
-
-    # Clean up any old documents with null fields
     try:
-        deleted = search_state_collection.delete_many(
-            {"$or": [
-                {"user_id": None},
-                {"query": None},
-                {"state_key": {"$exists": False}},
-            ]}
-        )
-        if deleted.deleted_count:
-            logger.info("Cleaned %d bad search_state docs", deleted.deleted_count)
-    except Exception as exc:
-        logger.warning("Cleanup failed: %s", exc)
-
-    try:
-        leads_collection.create_index([("user_id", 1), ("searched_query", 1), ("created_at", -1)])
-        leads_collection.create_index([("user_id", 1), ("website", 1)])
-        leads_collection.create_index([("user_id", 1), ("final_score", -1)])
-        leads_collection.create_index([("search_job_id", 1), ("result_index", 1)])
-        leads_collection.create_index([("user_id", 1), ("channel_type", 1)])
-        leads_collection.create_index([("user_id", 1), ("industry_detected", 1)])
-        leads_collection.create_index([("user_id", 1), ("city", 1)])
-        # Use state_key as the unique field — never null
-        search_state_collection.create_index("state_key", unique=True)
-        logger.info("MongoDB indexes ensured.")
+        res = init_indexes()
+        logger.info("MongoDB index check: %s", res.get("status"))
     except Exception as exc:
         logger.warning("Index creation skipped: %s", exc)
 
-    # Render uses this ping to avoid sleeping. Vercel functions are serverless,
-    # so a permanent keep-alive thread must not be started there.
-    if os.getenv("VERCEL") != "1":
+    # Render free tier keep-alive only (never on Vercel serverless)
+    if os.getenv("VERCEL") != "1" and os.getenv("ENABLE_KEEP_ALIVE", "false").lower() == "true":
         try:
             start_keep_alive()
         except Exception as e:
@@ -282,15 +276,28 @@ def _build_lead_doc(c: dict, query: str, country_filter: str,
         "semantic_score":     c.get("semantic_score", 0.0),
         "keyword_score":      c.get("keyword_score", 0.0),
         "domain_authority":   c.get("domain_authority", 0.0),
+        "source_reliability": c.get("source_reliability", 0.0),
         "contact_presence":   c.get("contact_presence", 0.0),
         "final_score":        c.get("final_score", 0.0),
+        "lead_score_100":     c.get("lead_score_100", round(float(c.get("final_score", 0.0) or 0.0) * 100, 1)),
+        "score_breakdown":    c.get("score_breakdown", {}),
+        "score_reasons":      c.get("score_reasons", []),
+        "missing_info":       c.get("missing_info", []),
+        "score_evidence":     c.get("score_evidence", []),
+        "scraped_urls":       c.get("scraped_urls", []),
+        "crawl_provider":     c.get("crawl_provider", ""),
         "importance":         c.get("importance", "low"),
         "compliance_gaps":    compliance_gaps,
-        "compliance_score":   compliance.get("compliance_score", 1.0),
+        "opportunities":      compliance.get("opportunities", c.get("opportunities", [])),
+        "compliance_score":   compliance.get("compliance_score", 0.0),
         "bis_certified":      compliance.get("bis",  {}).get("certified",  None),
         "gst_registered":     compliance.get("gst",  {}).get("registered", None),
         "iec_found":          compliance.get("dgft", {}).get("iec_found",  None),
         "mca_active":         mca.get("active", None),
+        "bis_status":         compliance.get("bis",  {}).get("status", "Not checked"),
+        "gst_status":         compliance.get("gst",  {}).get("status", "Not checked"),
+        "dgft_status":        compliance.get("dgft", {}).get("status", "Not checked"),
+        "mca_status":         mca.get("status", "Not checked"),
         "bis_detail":         compliance.get("bis",  {}).get("detail", ""),
         "gst_detail":         compliance.get("gst",  {}).get("detail", ""),
         "dgft_detail":        compliance.get("dgft", {}).get("detail", ""),
@@ -305,7 +312,7 @@ def _build_lead_doc(c: dict, query: str, country_filter: str,
         ),
         "searched_query": query,
         "source":         "google_semantic",
-        "created_at":     datetime.utcnow(),
+        "created_at":     datetime.now(timezone.utc),
     }
     if search_job_id:
         doc["search_job_id"] = search_job_id
@@ -450,8 +457,22 @@ def _run_discovery_job(job_id: str, query: str, continue_search: bool,
 # Auth routes
 # ---------------------------------------------------------------------------
 
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 @app.post("/auth/register")
-def auth_register(body: RegisterRequest):
+def auth_register(body: RegisterRequest, request: Request):
+    allowed, retry = _REGISTER_LIMITER.allow(f"reg:{_client_ip(request)}")
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many registration attempts. Retry in {retry}s.",
+            headers={"Retry-After": str(retry)},
+        )
     try:
         user = register_user(body.username, body.password, body.email)
     except ValueError as e:
@@ -461,7 +482,15 @@ def auth_register(body: RegisterRequest):
 
 
 @app.post("/auth/login")
-def auth_login(body: LoginRequest):
+def auth_login(body: LoginRequest, request: Request):
+    key = f"login:{_client_ip(request)}:{(body.username or '').strip().lower()}"
+    allowed, retry = _LOGIN_LIMITER.allow(key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many login attempts. Retry in {retry}s.",
+            headers={"Retry-After": str(retry)},
+        )
     try:
         return login_user(body.username, body.password)
     except ValueError as e:
@@ -492,57 +521,55 @@ def llm_provider_info():
 
 
 @app.get("/admin/health")
-def health_check():
-    """Full system health — diagnose SERP + LLM + MongoDB + Node crawler."""
-    import os
+def health_check(admin: dict = Depends(require_admin)):
+    """System health check (admin only — never exposes secret values or previews)."""
     results = {}
 
     serp_key = os.getenv("SERP_API_KEY", "")
-    results["serp_api"] = {
-        "key_set":     bool(serp_key.strip()),
-        "key_preview": (serp_key[:6] + "...") if serp_key else "NOT SET",
-    }
+    results["serp_api"] = {"configured": bool(serp_key.strip())}
 
     try:
         try:
-            from .llm import get_all_providers, _PROVIDER_DEAD
+            from .llm import get_all_providers, get_usage_stats
         except ImportError:
-            from llm import get_all_providers, _PROVIDER_DEAD
-        results["llm_providers"]           = get_all_providers()
-        results["llm_dead_this_session"]   = dict(_PROVIDER_DEAD)
+            from llm import get_all_providers, get_usage_stats
+        results["llm_providers"] = get_all_providers()
+        results["llm_usage"] = get_usage_stats()
     except Exception as e:
-        results["llm_providers"] = {"error": str(e)}
+        results["llm_providers"] = {"error": sanitize_error(e)}
 
     try:
         try:
             from .database import db
         except ImportError:
             from database import db
-        db.command("ping")
-        results["mongodb"] = {"status": "connected"}
+        if db is None:
+            results["mongodb"] = {"status": "not_configured"}
+        else:
+            db.command("ping")
+            results["mongodb"] = {"status": "connected"}
     except Exception as e:
-        results["mongodb"] = {"status": "error", "detail": str(e)}
+        results["mongodb"] = {"status": "error", "detail": sanitize_error(e)}
 
-    try:
-        import requests as _r
-        r = _r.get(
-            f"{os.getenv('NODE_CRAWLER_URL','http://127.0.0.1:5050')}/health",
-            timeout=3,
-        )
-        results["node_crawler"] = {"status": "ok" if r.status_code == 200 else f"HTTP {r.status_code}"}
-    except Exception as e:
-        results["node_crawler"] = {"status": "unreachable", "detail": str(e)}
+    node_url = os.getenv("NODE_CRAWLER_URL", "").strip().rstrip("/")
+    if node_url:
+        try:
+            import requests as _r
+            r = _r.get(f"{node_url}/health", timeout=3)
+            results["node_crawler"] = {"status": "ok" if r.status_code == 200 else f"HTTP {r.status_code}"}
+        except Exception as e:
+            results["node_crawler"] = {"status": "unreachable", "detail": sanitize_error(e)}
+    else:
+        results["node_crawler"] = {"status": "not_configured"}
 
-    results["firecrawl"] = {
-        "configured": bool(os.getenv("FIRECRAWL_API_KEY", "").strip())
-    }
-
+    results["firecrawl"] = {"configured": bool(os.getenv("FIRECRAWL_API_KEY", "").strip())}
+    results["job_execution_mode"] = JOB_EXECUTION_MODE
     return results
 
 
 @app.get("/admin/test-llm")
-def test_llm():
-    """Quick test — which LLM providers are actually responding right now."""
+def test_llm(admin: dict = Depends(require_admin)):
+    """Admin-only diagnostic testing which configured LLM providers respond."""
     try:
         try:
             from .llm import _call_llm, _get_provider, get_all_providers
@@ -552,46 +579,38 @@ def test_llm():
         providers_status = get_all_providers()
         working, failed = [], []
 
-        for name in ["deepseek", "groq", "grok", "openrouter"]:
-            pname, cfg = _get_provider(name)
+        for name in ["groq", "deepseek", "grok", "openrouter"]:
+            pname, _ = _get_provider(name)
             if not pname:
                 failed.append({"provider": name, "reason": "key missing or marked dead"})
                 continue
             try:
                 result = _call_llm(
                     [{"role": "user", "content": 'Reply with just: {"ok": true}'}],
-                    provider_name=name, max_tokens=20, temperature=0.0, retries=1,
+                    provider_name=name, max_tokens=120, temperature=0.0, retries=1,
                 )
                 working.append({"provider": name, "response": result[:60]})
             except Exception as e:
-                failed.append({"provider": name, "error": str(e)})
+                failed.append({"provider": name, "error": sanitize_error(e)})
 
         return {"working": working, "failed": failed, "providers": providers_status}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": sanitize_error(e)}
 
 
-# ---------------------------------------------------------------------------
-# Admin fix endpoint — visit once to clean up old indexes/docs, then remove
-# ---------------------------------------------------------------------------
-
-@app.get("/admin/fix-indexes")
-def fix_indexes():
-    results = {}
-    for idx in ["query_1", "user_id_1_query_1"]:
-        try:
-            search_state_collection.drop_index(idx)
-            results[idx] = "dropped"
-        except Exception as e:
-            results[idx] = f"already gone or error: {e}"
-    deleted = search_state_collection.delete_many(
-        {"$or": [
-            {"user_id": None},
-            {"query": None},
-            {"state_key": {"$exists": False}},
-        ]}
-    )
-    results["deleted_bad_docs"] = deleted.deleted_count
+@app.post("/admin/fix-indexes")
+def fix_indexes(admin: dict = Depends(require_admin)):
+    """Admin-only maintenance endpoint to rebuild MongoDB indexes."""
+    results = init_indexes()
+    if search_state_collection is not None:
+        deleted = search_state_collection.delete_many(
+            {"$or": [
+                {"user_id": None},
+                {"query": None},
+                {"state_key": {"$exists": False}},
+            ]}
+        )
+        results["deleted_bad_docs"] = deleted.deleted_count
     return results
 
 
@@ -619,40 +638,58 @@ def start_search(
 
     job_id = uuid.uuid4().hex
     job = {
-        "job_id": job_id, "query": query, "status": "queued",
+        "job_id": job_id, "job_type": "search", "query": query, "status": "queued",
         "user_id": user_id,
         "continue_search": continue_search, "scan_all_remaining": scan_all_remaining,
         "country_filter": country_filter, "trusted_only": trusted_only,
         "quality_threshold": quality_threshold,
-        "created_at": datetime.utcnow(), "started_at": None, "finished_at": None,
+        "created_at": datetime.now(timezone.utc), "started_at": None, "finished_at": None,
         "saved": 0, "linkedin_saved": 0, "saved_total": 0,
         "has_more": True, "next_start": 0, "pages_scanned": 0,
         "error": "", "results": [],
     }
+    create_job(job)
     with SEARCH_JOBS_LOCK:
         SEARCH_JOBS[job_id] = job
 
-    worker = threading.Thread(
-        target=_run_discovery_job,
-        args=(job_id, query, continue_search, scan_all_remaining,
-              country_filter, trusted_only, user_id, quality_threshold),
-        daemon=True,
-    )
-    worker.start()
-    return {"job_id": job_id, "status": "started", "query": query,
-            "continue_search": continue_search, "country_filter": country_filter}
+    if JOB_EXECUTION_MODE == "thread":
+        worker = threading.Thread(
+            target=_run_discovery_job,
+            args=(job_id, query, continue_search, scan_all_remaining,
+                  country_filter, trusted_only, user_id, quality_threshold),
+            daemon=True,
+        )
+        worker.start()
+        return {"job_id": job_id, "status": "started", "execution_mode": "thread",
+                "query": query, "continue_search": continue_search, "country_filter": country_filter}
+
+    return {"job_id": job_id, "status": "queued", "execution_mode": "worker",
+            "query": query, "continue_search": continue_search, "country_filter": country_filter}
+
+
+def _get_job_payload(job_id: str, user: dict) -> dict:
+    """Read job metadata from memory first, then MongoDB (survives restarts/serverless)."""
+    with SEARCH_JOBS_LOCK:
+        mem = SEARCH_JOBS.get(job_id)
+        if mem:
+            if mem.get("user_id") != user["user_id"] and user.get("role") != "admin":
+                raise HTTPException(status_code=403, detail="access denied")
+            payload = {k: v for k, v in mem.items() if k != "results"}
+            payload["results_count"] = len(mem.get("results", []))
+            return payload
+
+    try:
+        db_job = load_job_for_user(job_id, user)
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="access denied")
+    if not db_job:
+        raise HTTPException(status_code=404, detail="job not found")
+    return db_job
 
 
 @app.get("/search/status/{job_id}")
 def search_status(job_id: str, user: dict = Depends(get_current_user)):
-    with SEARCH_JOBS_LOCK:
-        job = SEARCH_JOBS.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="job not found")
-        if job.get("user_id") != user["user_id"] and user.get("role") != "admin":
-            raise HTTPException(status_code=403, detail="access denied")
-        payload = {k: v for k, v in job.items() if k != "results"}
-        payload["results_count"] = len(job["results"])
+    payload = _get_job_payload(job_id, user)
     payload["ask_continue"] = bool(
         payload.get("status") == "completed" and payload.get("has_more")
     )
@@ -660,17 +697,22 @@ def search_status(job_id: str, user: dict = Depends(get_current_user)):
 
 
 @app.get("/search/results/{job_id}")
-def search_results(job_id: str, since: int = 0,
+def search_results(job_id: str, since: int = 0, limit: int = 200,
                    user: dict = Depends(get_current_user)):
+    # Enforce ownership (works for both in-memory and MongoDB jobs)
+    _get_job_payload(job_id, user)
     with SEARCH_JOBS_LOCK:
         job = SEARCH_JOBS.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="job not found")
-        if job.get("user_id") != user["user_id"] and user.get("role") != "admin":
-            raise HTTPException(status_code=403, detail="access denied")
-        total     = len(job["results"])
-        start_idx = max(0, min(int(since), total))
-        items     = job["results"][start_idx:]
+        if job and job.get("results"):
+            total = len(job["results"])
+            start_idx = max(0, min(int(since), total))
+            cap = max(1, min(int(limit), 1000))
+            items = job["results"][start_idx : start_idx + cap]
+            return {"job_id": job_id, "results": items,
+                    "next_since": start_idx + len(items), "total": total}
+
+    items, total = load_job_results(job_id, since=since, limit=limit)
+    start_idx = max(0, min(int(since), total))
     return {"job_id": job_id, "results": items,
             "next_since": start_idx + len(items), "total": total}
 
@@ -804,34 +846,72 @@ def assistant_research(body: AssistantResearchRequest,
 
     job_id = uuid.uuid4().hex
     job = {
-        "job_id": job_id, "query": body.brief.get("industry_or_service", ""),
+        "job_id": job_id, "job_type": "assistant",
+        "query": body.brief.get("industry_or_service", ""),
         "status": "queued", "user_id": user_id, "brief": body.brief,
-        "created_at": datetime.utcnow(), "started_at": None, "finished_at": None,
+        "created_at": datetime.now(timezone.utc), "started_at": None, "finished_at": None,
         "verified_count": 0, "rejected_count": 0, "total_candidates": 0,
         "saved_total": 0, "stage": "queued", "stage_detail": {},
         "error": "", "results": [],
     }
+    create_job(job)
     with SEARCH_JOBS_LOCK:
         SEARCH_JOBS[job_id] = job
 
-    worker = threading.Thread(
-        target=_run_assistant_job, args=(job_id, body.brief, user_id), daemon=True)
-    worker.start()
+    if JOB_EXECUTION_MODE == "thread":
+        worker = threading.Thread(
+            target=_run_assistant_job, args=(job_id, body.brief, user_id), daemon=True)
+        worker.start()
+        return {"job_id": job_id, "status": "started", "execution_mode": "thread", "brief": body.brief}
 
-    return {"job_id": job_id, "status": "started", "brief": body.brief}
+    return {"job_id": job_id, "status": "queued", "execution_mode": "worker", "brief": body.brief}
 
 
 @app.get("/assistant/status/{job_id}")
 def assistant_status(job_id: str, user: dict = Depends(get_current_user)):
-    with SEARCH_JOBS_LOCK:
-        job = SEARCH_JOBS.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="job not found")
-        if job.get("user_id") != user["user_id"] and user.get("role") != "admin":
-            raise HTTPException(status_code=403, detail="access denied")
-        payload = {k: v for k, v in job.items() if k != "results"}
-        payload["results_count"] = len(job["results"])
-    return payload
+    return _get_job_payload(job_id, user)
+
+
+class AssistantAgentRequest(BaseModel):
+    message: str
+    complex_task: bool = False
+    max_iterations: int = 4
+
+
+@app.post("/assistant/agent")
+def assistant_agent(body: AssistantAgentRequest, user: dict = Depends(get_current_user)):
+    """Execute a Groq function-calling agent turn using controlled backend tools."""
+    prompt = (body.message or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="message is required")
+
+    try:
+        from .ai_tools import TOOL_SCHEMAS, execute_tool
+        from .llm import run_tool_loop
+    except ImportError:
+        from ai_tools import TOOL_SCHEMAS, execute_tool
+        from llm import run_tool_loop
+
+    system_msg = (
+        "You are Buyera AI, a B2B lead discovery and company intelligence assistant. "
+        "Use the provided tools to search real companies, scrape public websites, verify contacts honestly, "
+        "and check compliance signals. Never invent facts, emails, phone numbers, or claim MX-only checks "
+        "prove mailbox deliverability. Never treat missing registry lookups as confirmed violations."
+    )
+
+    try:
+        return run_tool_loop(
+            messages=[
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": prompt},
+            ],
+            tools=TOOL_SCHEMAS,
+            tool_executor=lambda name, args: execute_tool(name, args, user=user),
+            complex_task=body.complex_task,
+            max_iterations=max(1, min(int(body.max_iterations), 5)),
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=sanitize_error(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -900,7 +980,7 @@ def leads_by_industry(
     user: dict = Depends(get_current_user),
 ):
     filters = _user_base_filter(user, country_filter)
-    filters["industry_detected"] = {"$regex": industry.strip(), "$options": "i"}
+    filters["industry_detected"] = {"$regex": re.escape(industry.strip()), "$options": "i"}
     filters["source"]            = {"$ne": "linkedin_semantic"}
     if min_score > 0:
         filters["final_score"] = {"$gte": float(min_score)}
@@ -956,11 +1036,16 @@ def enrich_compliance_background(
             {"_id": lead["_id"]},
             {"$set": {
                 "compliance_gaps":    compliance_gaps,
-                "compliance_score":   compliance.get("compliance_score", 1.0),
+                "opportunities":      compliance.get("opportunities", []),
+                "compliance_score":   compliance.get("compliance_score", 0.0),
                 "bis_certified":      compliance.get("bis",  {}).get("certified",  None),
                 "gst_registered":     compliance.get("gst",  {}).get("registered", None),
                 "iec_found":          compliance.get("dgft", {}).get("iec_found",  None),
                 "mca_active":         mca.get("active",     None),
+                "bis_status":         compliance.get("bis",  {}).get("status", "Not checked"),
+                "gst_status":         compliance.get("gst",  {}).get("status", "Not checked"),
+                "dgft_status":        compliance.get("dgft", {}).get("status", "Not checked"),
+                "mca_status":         mca.get("status", "Not checked"),
                 "bis_detail":         compliance.get("bis",  {}).get("detail",     ""),
                 "gst_detail":         compliance.get("gst",  {}).get("detail",     ""),
                 "dgft_detail":        compliance.get("dgft", {}).get("detail",     ""),
@@ -1045,11 +1130,16 @@ def recheck_lead(lead_id: str, user: dict = Depends(get_current_user)):
     mca             = compliance.get("mca", {})
     update = {
         "compliance_gaps":    compliance_gaps,
-        "compliance_score":   compliance.get("compliance_score", 1.0),
+        "opportunities":      compliance.get("opportunities", []),
+        "compliance_score":   compliance.get("compliance_score", 0.0),
         "bis_certified":      compliance.get("bis",  {}).get("certified",  None),
         "gst_registered":     compliance.get("gst",  {}).get("registered", None),
         "iec_found":          compliance.get("dgft", {}).get("iec_found",  None),
         "mca_active":         mca.get("active",     None),
+        "bis_status":         compliance.get("bis",  {}).get("status", "Not checked"),
+        "gst_status":         compliance.get("gst",  {}).get("status", "Not checked"),
+        "dgft_status":        compliance.get("dgft", {}).get("status", "Not checked"),
+        "mca_status":         mca.get("status", "Not checked"),
         "bis_detail":         compliance.get("bis",  {}).get("detail",     ""),
         "gst_detail":         compliance.get("gst",  {}).get("detail",     ""),
         "dgft_detail":        compliance.get("dgft", {}).get("detail",     ""),
@@ -1077,7 +1167,7 @@ def clear(user: dict = Depends(get_current_user)):
     else:
         leads_collection.delete_many({"user_id": user["user_id"]})
         search_state_collection.delete_many(
-            {"state_key": {"$regex": f"^{user['user_id']}\\|"}}
+            {"state_key": {"$regex": f"^{re.escape(user['user_id'])}\\|"}}
         )
         with SEARCH_JOBS_LOCK:
             to_del = [jid for jid, j in SEARCH_JOBS.items()
@@ -1092,19 +1182,31 @@ def clear(user: dict = Depends(get_current_user)):
 # ---------------------------------------------------------------------------
 
 @app.get("/admin/test-search")
-def test_search(query: str = "electronics importers india"):
-    """Call SERP API directly and return raw results for debugging."""
+def test_search(
+    query: str = "electronics importers india",
+    admin: dict = Depends(require_admin),
+):
+    """Admin-only SERP API diagnostic (never exposes key previews)."""
     try:
         from scraper_google import google_search, SERP_API_KEY
     except ImportError:
         from .scraper_google import google_search, SERP_API_KEY
 
     return {
-        "serp_api_key_set": bool(SERP_API_KEY and SERP_API_KEY.strip()),
-        "serp_api_key_preview": SERP_API_KEY[:8] + "..." if SERP_API_KEY else "NOT SET",
+        "serp_api_configured": bool(SERP_API_KEY and SERP_API_KEY.strip()),
         "query": query,
         "result": google_search(query, max_results=3),
     }
+
+
+@app.get("/llm/usage")
+def llm_usage(admin: dict = Depends(require_admin)):
+    """Admin-only LLM token usage and estimated cost telemetry."""
+    try:
+        from llm import get_usage_stats
+    except ImportError:
+        from .llm import get_usage_stats
+    return get_usage_stats()
 
 
 # ---------------------------------------------------------------------------
@@ -1176,9 +1278,12 @@ def extract_directory(body: DirectoryExtractRequest,
     except ImportError:
         from .llm import extract_directory_companies
 
-    # If no content passed, crawl the page
+    # If no content passed, crawl the page safely (SSRF-protected)
     content = body.content
     if not content and body.website:
+        ok, reason = validate_public_url(body.website)
+        if not ok:
+            raise HTTPException(status_code=400, detail=f"Blocked unsafe URL: {reason}")
         try:
             from scraper_google import deep_crawl
         except ImportError:

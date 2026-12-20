@@ -164,8 +164,10 @@ export function AssistantView({ token, onBack }: Props) {
         </div>
         <h2>AI Lead Research Assistant</h2>
         <p>
-          I&apos;ll ask a few questions, then find companies with <strong>verified</strong> emails
-          and phone numbers only.
+          I&apos;ll ask a few questions, then find companies whose email and phone pass our checks
+          (clearly distinguishing <strong>Domain/MX valid</strong> vs{" "}
+          <strong>Provider verified</strong>, and <strong>Format valid</strong> vs{" "}
+          <strong>Carrier verified</strong>).
         </p>
       </div>
 
@@ -212,13 +214,15 @@ export function AssistantView({ token, onBack }: Props) {
                         <div className="small">
                           Email: <strong>{safe(lead.email)}</strong>{" "}
                           <span className="badge b-clean">
-                            Deliverable ({lead.email_verification?.score ?? "?"})
+                            {safe(lead.email_verification?.status) || "Checked"} (
+                            {lead.email_verification?.score ?? "?"})
                           </span>
                         </div>
                         <div className="small">
                           Phone: <strong>{safe(lead.phone)}</strong>{" "}
                           <span className="badge b-clean">
-                            Valid ({lead.phone_verification?.country || "—"})
+                            {safe(lead.phone_verification?.status) || "Checked"} (
+                            {lead.phone_verification?.country || "—"})
                           </span>
                         </div>
                         {safe(lead.active_website || lead.website) && (

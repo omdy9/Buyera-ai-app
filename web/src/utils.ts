@@ -122,9 +122,10 @@ export function formatCellValue(col: string, value: unknown): string {
 
 export function downloadCsv(rows: Record<string, unknown>[], columns: string[], filename: string) {
   const escapeCsv = (val: unknown) => {
-    const s = Array.isArray(val) ? val.join(", ") : String(val ?? "");
-    const clean = s.replace(/\r?\n/g, " ");
-    return /[",]/.test(clean) ? `"${clean.replace(/"/g, '""')}"` : clean;
+    const raw = Array.isArray(val) ? val.join(", ") : String(val ?? "");
+    const clean = raw.replace(/\r?\n/g, " ");
+    const safeVal = /^[=+\-@\t\r]/.test(clean) ? `'${clean}` : clean;
+    return /[",]/.test(safeVal) ? `"${safeVal.replace(/"/g, '""')}"` : safeVal;
   };
   const header = columns.map(escapeCsv).join(",");
   const body = rows.map((r) => columns.map((c) => escapeCsv(r[c])).join(",")).join("\n");

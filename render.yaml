@@ -1,43 +1,87 @@
 services:
-  # ── Python / FastAPI backend ──────────────────────────────────────────────
+  # ── Python / FastAPI backend API ──────────────────────────────────────────
   - type: web
     name: buyera-ai-backend
     runtime: python
     rootDir: .
-    buildCommand: >
-      pip install --upgrade pip &&
-      pip install -r requirements_backend.txt &&
-      python -m spacy download en_core_web_sm
-    startCommand: >
-      python -m uvicorn backend.main:app
-      --host 0.0.0.0 --port $PORT --workers 1
+    buildCommand: pip install --upgrade pip && pip install -r requirements_backend.txt
+    startCommand: python -m uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1
     envVars:
+      - key: APP_ENV
+        value: production
       - key: MONGO_URI
+        sync: false
+      - key: TOKEN_SECRET
+        sync: false
+      - key: CORS_ORIGINS
         sync: false
       - key: SERP_API_KEY
         sync: false
+      - key: FIRECRAWL_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
+      - key: GROQ_REASONING_MODEL
+        value: openai/gpt-oss-120b
       - key: DEEPSEEK_API_KEY
         sync: false
       - key: GROK_API_KEY
         sync: false
-      - key: FIRECRAWL_API_KEY
-        sync: false
       - key: OPENROUTER_API_KEY
         sync: false
-      - key: TOKEN_SECRET
-        sync: false
       - key: LLM_PROVIDER
-        value: deepseek
+        value: groq
+      - key: JOB_EXECUTION_MODE
+        value: worker
       - key: NODE_CRAWLER_URL
-        value: http://127.0.0.1:5050
+        sync: false
     healthCheckPath: /
     autoDeploy: true
 
-  # ── Node.js crawler sidecar ───────────────────────────────────────────────
+  # ── Persistent MongoDB background job worker ──────────────────────────────
   - type: worker
+    name: buyera-job-worker
+    runtime: python
+    rootDir: .
+    buildCommand: pip install --upgrade pip && pip install -r requirements_backend.txt
+    startCommand: python -m backend.worker
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: MONGO_URI
+        sync: false
+      - key: TOKEN_SECRET
+        sync: false
+      - key: SERP_API_KEY
+        sync: false
+      - key: FIRECRAWL_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
+      - key: GROQ_REASONING_MODEL
+        value: openai/gpt-oss-120b
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: GROK_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: LLM_PROVIDER
+        value: groq
+      - key: NODE_CRAWLER_URL
+        sync: false
+    autoDeploy: true
+
+  # ── Optional Node.js fallback crawler (web service, not worker) ───────────
+  - type: web
     name: buyera-node-crawler
     runtime: node
     rootDir: crawler
-    buildCommand: npm install
+    buildCommand: npm ci
     startCommand: node index.js
-    envVars: []
+    healthCheckPath: /health
+    autoDeploy: true

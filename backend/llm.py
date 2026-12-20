@@ -1,24 +1,28 @@
 """
-llm.py  — v4  (Robust multi-model pipeline with OpenRouter primary fallback)
-=============================================================================
-Priority order per job:
-  Contact finder  : DeepSeek → OpenRouter → skip (return empty)
-  Lead validator  : Grok     → OpenRouter → rule-based fallback (never fails)
-  Directory extract: any available → skip
+llm.py — v5 (Groq-primary multi-provider pipeline + real function calling)
+==========================================================================
 
-Key fixes in v4:
-  - OpenRouter is now the PRIMARY fallback when DeepSeek/Grok are unavailable
-  - All LLM calls check availability BEFORE attempting (no wasted retries)
-  - Rule-based fallback in validate_and_analyse so leads are ALWAYS saved
-  - import path fixed for both package and standalone modes
-  - Provider health cache: once a provider fails 402/403, skip it for the session
+Verified Groq model IDs (checked against api.groq.com/openai/v1/models):
+  - Routine / fast (default): openai/gpt-oss-20b
+  - Complex reasoning:        openai/gpt-oss-120b
+  - Alternative:              qwen/qwen3.8-27b
+
+Provider priority is controlled by `LLM_PROVIDER` (default: `groq`), with
+automatic fallback across configured providers:
+  groq -> deepseek -> grok -> openrouter
 """
 
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import logging
 import os
 import re
-import json
+import threading
 import time
-import logging
+from typing import Any, Callable
+
 import requests
 from dotenv import load_dotenv
 
@@ -26,33 +30,112 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Provider config
+# Verified Groq model catalog
 # ---------------------------------------------------------------------------
-_PROVIDERS = {
-    "deepseek": {
-        "url":     "https://api.deepseek.com/v1/chat/completions",
-        "key_env": "DEEPSEEK_API_KEY",
-        "model":   os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
-    },
+GROQ_VERIFIED_MODELS = {
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+}
+
+GROQ_DEFAULT_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip() or "openai/gpt-oss-20b"
+GROQ_REASONING_MODEL = os.getenv("GROQ_REASONING_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
+
+# Approximate USD per 1M tokens for rough internal usage estimates (non-billing)
+_MODEL_COST_PER_1M: dict[str, tuple[float, float]] = {
+    "openai/gpt-oss-20b":  (0.075, 0.30),
+    "openai/gpt-oss-120b": (0.15,  0.60),
+    "qwen/qwen3.8-27b":    (0.15,  0.50),
+    "deepseek-chat":       (0.27,  1.10),
+    "grok-3-mini":         (0.30,  0.50),
+    "mistralai/mistral-7b-instruct:free": (0.0, 0.0),
+}
+
+_PROVIDERS: dict[str, dict[str, str]] = {
     "groq": {
-        "url":     "https://api.groq.com/openai/v1/chat/completions",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
         "key_env": "GROQ_API_KEY",
-        "model":   os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+        "model": GROQ_DEFAULT_MODEL,
+        "reasoning_model": GROQ_REASONING_MODEL,
+    },
+    "deepseek": {
+        "url": "https://api.deepseek.com/v1/chat/completions",
+        "key_env": "DEEPSEEK_API_KEY",
+        "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
+        "reasoning_model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
     },
     "grok": {
-        "url":     "https://api.x.ai/v1/chat/completions",
+        "url": "https://api.x.ai/v1/chat/completions",
         "key_env": "GROK_API_KEY",
-        "model":   os.getenv("GROK_MODEL", "grok-3-mini"),
+        "model": os.getenv("GROK_MODEL", "grok-3-mini"),
+        "reasoning_model": os.getenv("GROK_MODEL", "grok-3-mini"),
     },
     "openrouter": {
-        "url":     "https://openrouter.ai/api/v1/chat/completions",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
         "key_env": "OPENROUTER_API_KEY",
-        "model":   os.getenv("LLM_MODEL", "mistralai/mistral-7b-instruct:free"),
+        "model": os.getenv("LLM_MODEL", "mistralai/mistral-7b-instruct:free"),
+        "reasoning_model": os.getenv("LLM_MODEL", "mistralai/mistral-7b-instruct:free"),
     },
 }
 
-# Session-level health cache: if a provider returns 402/403 once, skip it
+# Session-level health cache: skip providers returning 401/402/403
 _PROVIDER_DEAD: dict[str, bool] = {}
+
+# Thread-safe token usage & estimated cost tracker
+_USAGE_LOCK = threading.Lock()
+_USAGE_STATS: dict[str, Any] = {
+    "calls": 0,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "estimated_cost_usd": 0.0,
+    "by_provider": {},
+}
+
+
+def _record_usage(provider: str, model: str, usage: dict | None) -> None:
+    if not usage or not isinstance(usage, dict):
+        return
+    p_tok = int(usage.get("prompt_tokens") or 0)
+    c_tok = int(usage.get("completion_tokens") or 0)
+    in_rate, out_rate = _MODEL_COST_PER_1M.get(model, (0.15, 0.50))
+    est = ((p_tok * in_rate) + (c_tok * out_rate)) / 1_000_000.0
+    with _USAGE_LOCK:
+        _USAGE_STATS["calls"] += 1
+        _USAGE_STATS["prompt_tokens"] += p_tok
+        _USAGE_STATS["completion_tokens"] += c_tok
+        _USAGE_STATS["estimated_cost_usd"] = round(_USAGE_STATS["estimated_cost_usd"] + est, 6)
+        bucket = _USAGE_STATS["by_provider"].setdefault(
+            f"{provider}:{model}",
+            {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0},
+        )
+        bucket["calls"] += 1
+        bucket["prompt_tokens"] += p_tok
+        bucket["completion_tokens"] += c_tok
+        bucket["estimated_cost_usd"] = round(bucket["estimated_cost_usd"] + est, 6)
+
+
+def get_usage_stats() -> dict:
+    with _USAGE_LOCK:
+        return json.loads(json.dumps(_USAGE_STATS))
+
+
+def reset_usage_stats() -> None:
+    with _USAGE_LOCK:
+        _USAGE_STATS.update({
+            "calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "by_provider": {},
+        })
+
+
+def _provider_order() -> list[str]:
+    preferred = os.getenv("LLM_PROVIDER", "groq").strip().lower()
+    base = ["groq", "deepseek", "grok", "openrouter"]
+    if preferred in base:
+        return [preferred] + [p for p in base if p != preferred]
+    return base
 
 
 def _has_key(name: str) -> bool:
@@ -67,98 +150,235 @@ def _is_alive(name: str) -> bool:
 
 
 def _mark_dead(name: str, status_code: int) -> None:
-    """Mark a provider as dead for this session if auth/billing error."""
     if status_code in (401, 402, 403):
         _PROVIDER_DEAD[name] = True
         logger.warning("Provider '%s' marked dead (HTTP %d) for this session", name, status_code)
 
 
-def _get_provider(name: str = None) -> tuple[str, dict] | tuple[None, None]:
-    """
-    Return (name, config) for the requested or best available provider.
-    Returns (None, None) if nothing is available.
-    """
+def _select_model(cfg: dict[str, str], *, model_override: str | None = None, complex_task: bool = False) -> str:
+    if model_override:
+        return model_override
+    if complex_task:
+        return cfg.get("reasoning_model") or cfg["model"]
+    return cfg["model"]
+
+
+def _get_provider(name: str | None = None) -> tuple[str, dict] | tuple[None, None]:
+    """Return (name, config) for the requested or best available provider."""
     if name:
         cfg = _PROVIDERS.get(name)
         if cfg and _is_alive(name):
             return name, cfg
         return None, None
 
-    # Auto-select: prefer deepseek → groq → grok → openrouter
-    for n in ["deepseek", "groq", "grok", "openrouter"]:
+    for n in _provider_order():
         if _is_alive(n):
             return n, _PROVIDERS[n]
     return None, None
 
 
-def _call_llm(messages: list, provider_name: str = None,
-              max_tokens: int = 800, temperature: float = 0.1,
-              retries: int = 2) -> str:
-    """
-    Call specified provider (or best available). Marks providers dead on
-    402/403 so they aren't retried in the same session.
-    Raises RuntimeError if all options exhausted.
-    """
-    # Build candidate list
+def _build_candidates(provider_name: str | None) -> list[str]:
+    order = _provider_order()
     if provider_name:
-        candidates = [provider_name]
-        # Always add openrouter as fallback
-        if provider_name != "openrouter" and _is_alive("openrouter"):
-            candidates.append("openrouter")
-    else:
-        candidates = [n for n in ["deepseek", "groq", "grok", "openrouter"] if _is_alive(n)]
+        candidates = [provider_name] if _is_alive(provider_name) else []
+        for n in order:
+            if n != provider_name and _is_alive(n):
+                candidates.append(n)
+        return candidates
+    return [n for n in order if _is_alive(n)]
 
+
+def _headers_for(cfg: dict[str, str]) -> dict[str, str]:
+    api_key = os.getenv(cfg["key_env"], "").strip()
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if "openrouter" in cfg["url"]:
+        headers["HTTP-Referer"] = "https://buyera.ai"
+        headers["X-Title"] = "Buyera AI Lead Discovery"
+    return headers
+
+
+def _call_llm_raw(
+    messages: list[dict],
+    *,
+    provider_name: str | None = None,
+    model_override: str | None = None,
+    complex_task: bool = False,
+    max_tokens: int = 800,
+    temperature: float = 0.1,
+    retries: int = 2,
+    timeout: int = 30,
+    tools: list[dict] | None = None,
+    tool_choice: str | dict | None = None,
+) -> tuple[dict, str, str]:
+    """Call an OpenAI-compatible chat completions endpoint.
+
+    Returns (assistant_message_dict, provider_name, model_used).
+    """
+    candidates = _build_candidates(provider_name)
     if not candidates:
         raise RuntimeError("No LLM provider available (all keys missing or dead)")
 
-    last_exc = None
+    last_exc: Exception | None = None
     for pname in candidates:
         cfg = _PROVIDERS.get(pname)
         if not cfg or not _is_alive(pname):
             continue
 
-        api_key = os.getenv(cfg["key_env"], "").strip()
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type":  "application/json",
-        }
-        if "openrouter" in cfg["url"]:
-            headers["HTTP-Referer"] = "https://buyera.ai"
-            headers["X-Title"]      = "Buyera AI Lead Discovery"
-
-        payload = {
-            "model":       cfg["model"],
-            "messages":    messages,
-            "max_tokens":  max_tokens,
+        model = _select_model(cfg, model_override=model_override, complex_task=complex_task)
+        headers = _headers_for(cfg)
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = tool_choice or "auto"
 
-        for attempt in range(retries):
+        for attempt in range(max(1, retries)):
             try:
-                resp = requests.post(cfg["url"], headers=headers,
-                                     json=payload, timeout=30)
-                if resp.status_code in (402, 403):
+                resp = requests.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
+                if resp.status_code in (401, 402, 403):
                     _mark_dead(pname, resp.status_code)
-                    break  # try next provider
+                    break
                 resp.raise_for_status()
-                return resp.json()["choices"][0]["message"]["content"]
+                body = resp.json()
+                _record_usage(pname, model, body.get("usage"))
+                choices = body.get("choices") or []
+                if not choices or not isinstance(choices[0], dict):
+                    raise ValueError(f"Empty choices from {pname}")
+                msg = choices[0].get("message") or {}
+                return msg, pname, model
             except requests.HTTPError as exc:
-                code = exc.response.status_code if exc.response else 0
+                code = exc.response.status_code if exc.response is not None else 0
                 _mark_dead(pname, code)
                 last_exc = exc
-                logger.warning("LLM %s attempt %d/%d HTTP %d", pname, attempt+1, retries, code)
-                break  # don't retry 4xx — move to next provider
+                logger.warning("LLM %s (%s) attempt %d/%d HTTP %d", pname, model, attempt + 1, retries, code)
+                break
             except Exception as exc:
                 last_exc = exc
-                logger.warning("LLM %s attempt %d/%d failed: %s", pname, attempt+1, retries, exc)
+                logger.warning("LLM %s (%s) attempt %d/%d failed: %s", pname, model, attempt + 1, retries, exc)
                 if attempt < retries - 1:
-                    time.sleep(1.5)
+                    time.sleep(1.0)
 
     raise RuntimeError(f"All LLM providers exhausted. Last error: {last_exc}")
 
 
+def _call_llm(
+    messages: list,
+    provider_name: str | None = None,
+    max_tokens: int = 800,
+    temperature: float = 0.1,
+    retries: int = 2,
+    *,
+    complex_task: bool = False,
+    model_override: str | None = None,
+) -> str:
+    """Call specified provider (or best available) and return assistant text content."""
+    msg, _, _ = _call_llm_raw(
+        messages,
+        provider_name=provider_name,
+        model_override=model_override,
+        complex_task=complex_task,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        retries=retries,
+    )
+    return str(msg.get("content") or "")
+
+
+def run_tool_loop(
+    messages: list[dict],
+    tools: list[dict],
+    tool_executor: Callable[[str, dict], Any],
+    *,
+    provider_name: str | None = None,
+    model_override: str | None = None,
+    complex_task: bool = False,
+    max_iterations: int = 4,
+    max_tokens: int = 900,
+    temperature: float = 0.1,
+) -> dict:
+    """Execute an OpenAI/Groq-compatible tool-calling loop with strict iteration limits.
+
+    Returns {content, provider, model, tool_calls_made, iterations}.
+    """
+    convo = list(messages)
+    tool_calls_made: list[dict] = []
+    last_provider = ""
+    last_model = ""
+    max_iters = max(1, min(int(max_iterations), 8))
+
+    for iteration in range(1, max_iters + 1):
+        msg, pname, model = _call_llm_raw(
+            convo,
+            provider_name=provider_name,
+            model_override=model_override,
+            complex_task=complex_task,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            tools=tools,
+            tool_choice="auto",
+        )
+        last_provider = pname
+        last_model = model
+
+        calls = msg.get("tool_calls") or []
+        if not calls:
+            return {
+                "content": str(msg.get("content") or ""),
+                "provider": pname,
+                "model": model,
+                "tool_calls_made": tool_calls_made,
+                "iterations": iteration,
+            }
+
+        convo.append({
+            "role": "assistant",
+            "content": msg.get("content") or "",
+            "tool_calls": calls,
+        })
+
+        for tc in calls:
+            tc_id = str(tc.get("id") or f"call_{iteration}")
+            fn = tc.get("function") or {}
+            fn_name = str(fn.get("name") or "")
+            raw_args = fn.get("arguments") or "{}"
+
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                if not isinstance(args, dict):
+                    raise ValueError("Tool arguments must be a JSON object")
+                result = tool_executor(fn_name, args)
+                status_ok = True
+            except Exception as exc:
+                logger.warning("Tool call '%s' failed: %s", fn_name, exc)
+                result = {"error": str(exc)}
+                status_ok = False
+
+            tool_calls_made.append({"tool": fn_name, "ok": status_ok, "arguments": args if status_ok else {}})
+            convo.append({
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "name": fn_name,
+                "content": json.dumps(result, default=str)[:8000],
+            })
+
+    return {
+        "content": "Reached maximum tool-call iterations.",
+        "provider": last_provider,
+        "model": last_model,
+        "tool_calls_made": tool_calls_made,
+        "iterations": max_iters,
+    }
+
+
 def _extract_json(text: str) -> dict:
-    clean = re.sub(r"```(?:json)?", "", text).replace("```", "").strip()
+    clean = re.sub(r"```(?:json)?", "", text or "").replace("```", "").strip()
     match = re.search(r"\{.*\}", clean, re.DOTALL)
     if match:
         return json.loads(match.group())
@@ -166,30 +386,30 @@ def _extract_json(text: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# JOB 1 — Contact Finder (DeepSeek preferred, OpenRouter fallback)
+# JOB 1 — Contact Finder (Groq fast model preferred)
 # ---------------------------------------------------------------------------
 
 _CONTACT_PROMPT = """\
-You are a B2B contact research specialist. Find the best person to contact at this company.
+Extract a REAL decision-maker contact from this company website text ONLY.
+Do NOT invent or guess names, emails, phones, or LinkedIn URLs.
 
-Company Name: {company}
+Company: {company}
 Website: {website}
-Website Content:
+Content:
 {content}
-
-Search for: Owner / Founder / Director / CEO / MD / Partner name, email, phone, LinkedIn.
 
 Return ONLY valid JSON:
 {{
-  "contact_person":  "Full name",
-  "contact_title":   "Job title",
-  "contact_email":   "Direct email if found",
-  "contact_phone":   "Phone/mobile if found",
-  "contact_linkedin":"LinkedIn URL if found",
-  "confidence":      "high / medium / low",
-  "source":          "Where found"
+  "contact_person": "",
+  "contact_title": "",
+  "contact_email": "",
+  "contact_phone": "",
+  "contact_linkedin": "",
+  "confidence": "low",
+  "source": ""
 }}
 """
+
 
 def find_contact_person(company: str, website: str, content: str) -> dict:
     fallback = {
@@ -199,30 +419,27 @@ def find_contact_person(company: str, website: str, content: str) -> dict:
     if not content or len(content.strip()) < 50:
         return fallback
 
-    # Try DeepSeek first, then OpenRouter
-    pname, _ = _get_provider("deepseek")
+    pname, _ = _get_provider()
     if not pname:
-        pname, _ = _get_provider("openrouter")
-    if not pname:
-        logger.info("No provider available for contact finding — skipping")
         return fallback
 
     prompt = _CONTACT_PROMPT.format(
-        company=company[:100], website=website[:100], content=content[:4000])
+        company=company[:100], website=website[:100], content=content[:4000]
+    )
     try:
-        text   = _call_llm([{"role": "user", "content": prompt}],
-                           provider_name=pname, max_tokens=400, temperature=0.1)
+        text = _call_llm(
+            [{"role": "user", "content": prompt}],
+            provider_name=pname, max_tokens=400, temperature=0.0, complex_task=False,
+        )
         result = _extract_json(text)
-        logger.info("Contact found for %s: %s (conf: %s)",
-                    company, result.get("contact_person","—"), result.get("confidence","?"))
         return {
-            "contact_person":   str(result.get("contact_person",   "") or ""),
-            "contact_title":    str(result.get("contact_title",    "") or ""),
-            "contact_email":    str(result.get("contact_email",    "") or ""),
-            "contact_phone":    str(result.get("contact_phone",    "") or ""),
+            "contact_person":   str(result.get("contact_person", "") or ""),
+            "contact_title":    str(result.get("contact_title", "") or ""),
+            "contact_email":    str(result.get("contact_email", "") or ""),
+            "contact_phone":    str(result.get("contact_phone", "") or ""),
             "contact_linkedin": str(result.get("contact_linkedin", "") or ""),
-            "confidence":       str(result.get("confidence",       "low") or "low"),
-            "source":           str(result.get("source",           "") or ""),
+            "confidence":       str(result.get("confidence", "low") or "low"),
+            "source":           str(result.get("source", "") or ""),
         }
     except Exception as exc:
         logger.warning("Contact find failed for %s: %s", company, exc)
@@ -230,11 +447,12 @@ def find_contact_person(company: str, website: str, content: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# JOB 2 — Lead Validator (Grok preferred, OpenRouter fallback, rule-based last)
+# JOB 2 — Lead Validator (routine = fast 20B model, rule-based fallback)
 # ---------------------------------------------------------------------------
 
 _VALIDATE_PROMPT = """\
-You are a B2B sales analyst. Validate this company as a sales prospect and extract its profile.
+You are a B2B sales analyst. Validate this company as a prospect based ONLY on the provided content.
+Do NOT invent facts not supported by the source text.
 
 Search Query: {query}
 Company: {company}
@@ -247,17 +465,17 @@ Return ONLY valid JSON:
   "is_valid_lead":      true,
   "rejection_reason":   "",
   "relevance_score":    7,
-  "summary":            "2-3 sentence description",
-  "usp":                "Unique selling point",
-  "products":           ["product1", "product2"],
-  "product_type":       "Primary product category",
-  "industry":           "Industry sector",
+  "summary":            "2-3 sentence description grounded in source text",
+  "usp":                "",
+  "products":           [],
+  "product_type":       "",
+  "industry":           "",
   "channel_type":       "Manufacturer / Importer / Trader / Wholesaler / Distributor / Retailer",
-  "company_size":       "Employee count",
-  "annual_turnover":    "Revenue if mentioned",
-  "city":               "HQ city",
-  "country":            "HQ country",
-  "incorporation_date": "Year founded",
+  "company_size":       "",
+  "annual_turnover":    "",
+  "city":               "",
+  "country":            "",
+  "incorporation_date": "",
   "certifications":     [],
   "export_markets":     [],
   "key_customers":      [],
@@ -265,37 +483,32 @@ Return ONLY valid JSON:
 }}
 """
 
-def validate_and_analyse(query: str, company: str, website: str, content: str) -> dict:
-    fallback = _rule_based_analyse(query, company, website, content)
 
+def validate_and_analyse(query: str, company: str, website: str, content: str, *, complex_task: bool = False) -> dict:
+    fallback = _rule_based_analyse(query, company, website, content)
     if not content or len(content.strip()) < 50:
         return fallback
 
-    # Try Grok first, then Groq, then OpenRouter
-    pname, _ = _get_provider("grok")
+    pname, _ = _get_provider()
     if not pname:
-        pname, _ = _get_provider("groq")
-    if not pname:
-        pname, _ = _get_provider("openrouter")
-    if not pname:
-        logger.info("No LLM provider available — using rule-based analysis for %s", company)
         return fallback
 
     prompt = _VALIDATE_PROMPT.format(
         query=query[:200], company=company[:100],
-        website=website[:100], content=content[:6000])
+        website=website[:100], content=content[:6000],
+    )
     try:
-        text   = _call_llm([{"role": "user", "content": prompt}],
-                           provider_name=pname, max_tokens=900, temperature=0.1)
+        text = _call_llm(
+            [{"role": "user", "content": prompt}],
+            provider_name=pname, max_tokens=900, temperature=0.1, complex_task=complex_task,
+        )
         result = _extract_json(text)
 
-        valid_channels = {"Manufacturer","Importer","Trader","Wholesaler","Distributor","Retailer",""}
-        channel = str(result.get("channel_type","") or "").strip().title()
+        valid_channels = {"Manufacturer", "Importer", "Trader", "Wholesaler", "Distributor", "Retailer", ""}
+        channel = str(result.get("channel_type", "") or "").strip().title()
         if channel not in valid_channels:
             channel = ""
 
-        logger.info("Validated %s: valid=%s score=%s (provider=%s)",
-                    company, result.get("is_valid_lead"), result.get("relevance_score"), pname)
         return {
             "is_valid_lead":      bool(result.get("is_valid_lead", True)),
             "rejection_reason":   str(result.get("rejection_reason", "") or ""),
@@ -322,46 +535,43 @@ def validate_and_analyse(query: str, company: str, website: str, content: str) -
 
 
 def _rule_based_analyse(query: str, company: str, website: str, content: str) -> dict:
-    """
-    Pure rule-based analysis — always succeeds, no LLM required.
-    Detects industry, channel type, city, country from text patterns.
-    """
-    from nlp import _query_tokens, keyword_match_ratio
-    import re as _re
+    """Pure rule-based analysis — always succeeds, no LLM required."""
+    try:
+        from .nlp import keyword_match_ratio
+    except ImportError:
+        from nlp import keyword_match_ratio
 
     text = (content or "").lower()
-    q_lo = query.lower()
+    q_lo = (query or "").lower()
 
-    # Channel detection
     channel_kw = {
-        "Manufacturer": ["manufacturer","manufacturing","we manufacture","our factory","oem","odm","fabricat"],
-        "Importer":     ["importer","import","we import","iec","customs","cif","fob"],
-        "Wholesaler":   ["wholesaler","wholesale","bulk","moq","minimum order"],
-        "Distributor":  ["distributor","distribution","authorised distributor","channel partner"],
-        "Trader":       ["trader","trading company","buy and sell"],
-        "Retailer":     ["retailer","retail","showroom","add to cart"],
+        "Manufacturer": ["manufacturer", "manufacturing", "we manufacture", "our factory", "oem", "odm", "fabricat"],
+        "Importer":     ["importer", "import", "we import", "iec", "customs", "cif", "fob"],
+        "Wholesaler":   ["wholesaler", "wholesale", "bulk", "moq", "minimum order"],
+        "Distributor":  ["distributor", "distribution", "authorised distributor", "channel partner"],
+        "Trader":       ["trader", "trading company", "buy and sell"],
+        "Retailer":     ["retailer", "retail", "showroom", "add to cart"],
     }
     channel = ""
-    best_ch  = 0
+    best_ch = 0
     for ch, kws in channel_kw.items():
         score = sum(1 for kw in kws if kw in text)
         if score > best_ch:
             best_ch, channel = score, ch
 
-    # Industry detection
     industry_map = {
-        "Electronics":     ["electronics","led","solar","circuit","semiconductor"],
-        "Pharmaceuticals": ["pharma","medicine","drug","biotech","api"],
-        "Textiles":        ["textile","fabric","garment","apparel","yarn"],
-        "Chemicals":       ["chemical","polymer","resin","adhesive","pigment"],
-        "Machinery":       ["machinery","machine","equipment","pump","valve","motor"],
-        "Food & Beverage": ["food","beverage","spice","dairy","snack"],
-        "Automotive":      ["automotive","automobile","tyre","auto parts"],
-        "Construction":    ["construction","cement","steel","tile","pipe"],
-        "IT & Software":   ["software","saas","cloud","erp","technology"],
-        "Healthcare":      ["healthcare","medical","diagnostics","surgical"],
-        "Logistics":       ["logistics","freight","shipping","warehouse"],
-        "Agriculture":     ["agriculture","fertilizer","seed","crop","farm"],
+        "Electronics":     ["electronics", "led", "solar", "circuit", "semiconductor"],
+        "Pharmaceuticals": ["pharma", "medicine", "drug", "biotech", "api"],
+        "Textiles":        ["textile", "fabric", "garment", "apparel", "yarn"],
+        "Chemicals":       ["chemical", "polymer", "resin", "adhesive", "pigment"],
+        "Machinery":       ["machinery", "machine", "equipment", "pump", "valve", "motor"],
+        "Food & Beverage": ["food", "beverage", "spice", "dairy", "snack"],
+        "Automotive":      ["automotive", "automobile", "tyre", "auto parts"],
+        "Construction":    ["construction", "cement", "steel", "tile", "pipe"],
+        "IT & Software":   ["software", "saas", "cloud", "erp", "technology"],
+        "Healthcare":      ["healthcare", "medical", "diagnostics", "surgical"],
+        "Logistics":       ["logistics", "freight", "shipping", "warehouse"],
+        "Agriculture":     ["agriculture", "fertilizer", "seed", "crop", "farm"],
     }
     industry = ""
     for ind, kws in industry_map.items():
@@ -369,31 +579,27 @@ def _rule_based_analyse(query: str, company: str, website: str, content: str) ->
             industry = ind
             break
 
-    # Simple city/country detection
-    city_list = ["Mumbai","Delhi","Bangalore","Hyderabad","Ahmedabad","Chennai",
-                 "Kolkata","Pune","Surat","Jaipur","Lucknow","Noida","Gurgaon",
-                 "Dubai","Singapore","London","New York","Toronto"]
+    city_list = [
+        "Mumbai", "Delhi", "Bangalore", "Hyderabad", "Ahmedabad", "Chennai",
+        "Kolkata", "Pune", "Surat", "Jaipur", "Lucknow", "Noida", "Gurgaon",
+        "Dubai", "Singapore", "London", "New York", "Toronto",
+    ]
     city = next((c for c in city_list if c.lower() in text), "")
 
     country = ""
-    for sig, name in [("india","India"),("uae","UAE"),("usa","USA"),
-                       ("uk","UK"),("singapore","Singapore"),("dubai","UAE")]:
+    for sig, name in [
+        ("india", "India"), ("uae", "UAE"), ("usa", "USA"),
+        ("uk", "UK"), ("singapore", "Singapore"), ("dubai", "UAE"),
+    ]:
         if sig in text:
             country = name
             break
 
-    # Extract emails
-    emails = _re.findall(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-z]{2,}", content or "")
-    best_email = next((e for e in emails if "@" in e and len(e) < 80 and
-                       not _re.search(r"^(noreply|no-reply|webmaster|example)", e, _re.I)), "")
-
-    # Relevance score based on keyword overlap
     kw_score = keyword_match_ratio(query, content or "") if content else 0.0
     rel_score = min(10, max(1, int(kw_score * 10) + (2 if channel else 0) + (1 if industry else 0)))
 
-    # Build a basic summary from content
-    sentences = [s.strip() for s in _re.split(r"[.!?]", content or "") if 20 < len(s.strip()) < 200]
-    summary   = ". ".join(sentences[:2]) if sentences else f"{company} — {industry or 'business'} company."
+    sentences = [s.strip() for s in re.split(r"[.!?]", content or "") if 20 < len(s.strip()) < 200]
+    summary = ". ".join(sentences[:2]) if sentences else f"{company} — {industry or 'business'} company."
 
     return {
         "is_valid_lead":      True,
@@ -422,7 +628,7 @@ def _rule_based_analyse(query: str, company: str, website: str, content: str) ->
 # ---------------------------------------------------------------------------
 
 _DIRECTORY_PROMPT = """\
-This webpage is a business directory. Extract ALL individual companies listed.
+This webpage is a business directory. Extract ALL individual companies listed in the text ONLY.
 
 Directory URL: {url}
 Page Content:
@@ -444,24 +650,25 @@ Return ONLY a valid JSON array:
 Return empty array [] if no companies found.
 """
 
+
 def extract_directory_companies(url: str, content: str) -> list:
     if not content:
         return []
-
     pname, _ = _get_provider()
     if not pname:
         return []
 
     prompt = _DIRECTORY_PROMPT.format(url=url[:100], content=content[:7000])
     try:
-        text  = _call_llm([{"role": "user", "content": prompt}],
-                          provider_name=pname, max_tokens=2000, temperature=0.1)
+        text = _call_llm(
+            [{"role": "user", "content": prompt}],
+            provider_name=pname, max_tokens=2000, temperature=0.1, complex_task=False,
+        )
         clean = re.sub(r"```(?:json)?", "", text).replace("```", "").strip()
         arr_m = re.search(r"\[.*\]", clean, re.DOTALL)
         if not arr_m:
             return []
         companies = json.loads(arr_m.group())
-        logger.info("Extracted %d companies from directory %s", len(companies), url)
         return companies if isinstance(companies, list) else []
     except Exception as exc:
         logger.warning("Directory extraction failed for %s: %s", url, exc)
@@ -473,38 +680,33 @@ def extract_directory_companies(url: str, content: str) -> list:
 # ---------------------------------------------------------------------------
 
 def full_llm_pipeline(query: str, company: str, website: str, content: str) -> dict:
-    """
-    Run contact finder + validator in parallel.
-    ALWAYS returns a result (rule-based fallback if all LLMs fail).
-    """
-    import concurrent.futures
-
-    contact_result  = {}
-    validate_result = {}
+    """Run contact finder + validator in parallel. Always returns a dict."""
+    contact_result: dict = {}
+    validate_result: dict = {}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-        f_contact  = ex.submit(find_contact_person, company, website, content)
+        f_contact = ex.submit(find_contact_person, company, website, content)
         f_validate = ex.submit(validate_and_analyse, query, company, website, content)
         try:
-            contact_result  = f_contact.result(timeout=35)
-        except Exception as e:
-            logger.warning("Contact pipeline timeout/error: %s", e)
+            contact_result = f_contact.result(timeout=35)
+        except Exception as exc:
+            logger.warning("Contact pipeline timeout/error: %s", exc)
         try:
             validate_result = f_validate.result(timeout=40)
-        except Exception as e:
-            logger.warning("Validate pipeline timeout/error: %s", e)
+        except Exception as exc:
+            logger.warning("Validate pipeline timeout/error: %s", exc)
 
     merged = dict(validate_result) if validate_result else _rule_based_analyse(query, company, website, content)
-
-    for field in ["contact_person", "contact_email", "contact_phone",
-                  "contact_title", "contact_linkedin", "confidence"]:
+    for field in (
+        "contact_person", "contact_email", "contact_phone",
+        "contact_title", "contact_linkedin", "confidence",
+    ):
         val = contact_result.get(field, "")
         if val and not merged.get(field):
             merged[field] = val
 
     if merged.get("contact_email") and not merged.get("email"):
         merged["email"] = merged["contact_email"]
-
     return merged
 
 
@@ -516,19 +718,26 @@ def get_active_provider() -> dict:
     pname, cfg = _get_provider()
     if not cfg:
         return {"provider": "none", "model": "none", "status": "no API key configured"}
-    return {"provider": pname, "model": cfg["model"], "url": cfg["url"], "status": "active"}
+    return {
+        "provider": pname,
+        "model": cfg["model"],
+        "reasoning_model": cfg.get("reasoning_model", cfg["model"]),
+        "url": cfg["url"],
+        "status": "active",
+    }
 
 
 def get_all_providers() -> dict:
     result = {}
     for name, cfg in _PROVIDERS.items():
-        key   = os.getenv(cfg["key_env"], "").strip()
-        dead  = _PROVIDER_DEAD.get(name, False)
+        key = os.getenv(cfg["key_env"], "").strip()
+        dead = _PROVIDER_DEAD.get(name, False)
         result[name] = {
             "available": bool(key) and not dead,
-            "key_set":   bool(key),
-            "dead":      dead,
-            "model":     cfg["model"],
+            "key_set": bool(key),
+            "dead": dead,
+            "model": cfg["model"],
+            "reasoning_model": cfg.get("reasoning_model", cfg["model"]),
         }
     return result
 

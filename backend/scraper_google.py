@@ -15,20 +15,33 @@ import logging
 import requests
 
 from bs4 import BeautifulSoup
-from serpapi import GoogleSearch
+try:
+    from serpapi import GoogleSearch
+except ImportError:
+    GoogleSearch = None  # type: ignore
 from dotenv import load_dotenv
 
 try:
     from .firecrawl_client import scrape_website as firecrawl_scrape
+    from .security import safe_http_get, validate_public_url
 except ImportError:
     from firecrawl_client import scrape_website as firecrawl_scrape
+    from security import safe_http_get, validate_public_url
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 load_dotenv()
 
 SERP_API_KEY     = os.getenv("SERP_API_KEY", "")
-NODE_CRAWLER_URL = os.getenv("NODE_CRAWLER_URL", "http://127.0.0.1:5050")
+NODE_CRAWLER_URL = os.getenv("NODE_CRAWLER_URL", "").strip().rstrip("/")
+
+# Configurable discovery & scraping limits (prevent runaway API spend / slow crawls)
+MAX_SERP_QUERIES          = max(1, min(int(os.getenv("MAX_SERP_QUERIES", "4")), 10))
+MAX_COMPANIES_PER_BATCH   = max(1, min(int(os.getenv("MAX_COMPANIES_PER_BATCH", "10")), 30))
+MAX_CONCURRENT_SCRAPES    = max(1, min(int(os.getenv("MAX_CONCURRENT_SCRAPES", "3")), 8))
+MAX_PAGES_PER_DOMAIN      = max(1, min(int(os.getenv("MAX_PAGES_PER_DOMAIN", "5")), 10))
+SCRAPE_TIMEOUT            = max(3, min(int(os.getenv("SCRAPE_TIMEOUT", "8")), 30))
+MAX_SERP_CALLS_PER_SEARCH = max(1, min(int(os.getenv("MAX_SERP_CALLS_PER_SEARCH", "6")), 16))
 
 logger = logging.getLogger(__name__)
 
@@ -120,10 +133,20 @@ _CERT_RE = re.compile(
     r"SA\s*8000|IATF|REACH|RoHS|IS\s*\d+|NABL|CRISIL|ZED|MSME)\b", re.I
 )
 
+# Prioritised sub-pages: Homepage -> About -> Contact -> Products/Services -> Certifications -> Export/Import -> Team
 CRAWL_PATHS = [
-    "", "/about", "/about-us", "/contact", "/contact-us",
-    "/products", "/our-products", "/services", "/team",
-    "/certifications", "/export", "/management",
+    "",
+    "/about-us",
+    "/about",
+    "/contact-us",
+    "/contact",
+    "/products",
+    "/services",
+    "/certifications",
+    "/export",
+    "/import-export",
+    "/leadership",
+    "/team",
 ]
 
 
@@ -154,16 +177,47 @@ def _domain_from_url(url: str) -> str:
         return ""
 
 
-def _da_heuristic(url: str) -> float:
-    netloc = _domain_from_url(url)
-    score  = 0.5
-    if netloc.endswith(".com"):
-        score += 0.20
-    if any(netloc.endswith(t) for t in [".in",".ae",".co.uk",".com.au",".sg",".ca",".co.in"]):
+def _source_reliability_score(company: dict) -> tuple[float, list[str]]:
+    """Transparent 0.0-1.0 website/source reliability indicator (replaces TLD heuristics)."""
+    url = str(company.get("active_website") or company.get("website") or "")
+    score = 0.0
+    reasons: list[str] = []
+    if url.startswith("https://"):
+        score += 0.30
+        reasons.append("HTTPS website")
+    elif url.startswith("http://"):
         score += 0.15
-    if len(netloc.split(".")) > 3:
-        score -= 0.10
-    return round(min(max(score, 0.0), 1.0), 3)
+        reasons.append("HTTP website (no TLS)")
+
+    scraped = company.get("scraped_urls") or []
+    if len(scraped) >= 3:
+        score += 0.30
+        reasons.append(f"Verified across {len(scraped)} crawled pages")
+    elif len(scraped) >= 1:
+        score += 0.15
+        reasons.append(f"Crawled {len(scraped)} page(s)")
+
+    content_len = len(str(company.get("content") or ""))
+    if content_len >= 1200:
+        score += 0.25
+        reasons.append("Rich website text extracted")
+    elif content_len >= 250:
+        score += 0.12
+        reasons.append("Moderate website text extracted")
+
+    if company.get("crawl_provider") == "firecrawl":
+        score += 0.15
+        reasons.append("Primary Firecrawl extraction succeeded")
+    elif company.get("crawl_provider") in ("node", "requests"):
+        score += 0.08
+        reasons.append(f"Fallback crawler ({company.get('crawl_provider')}) extracted content")
+
+    return round(min(score, 1.0), 3), reasons
+
+
+def _da_heuristic(url: str) -> float:
+    """Deprecated alias kept for backwards compatibility; prefers HTTPS check only."""
+    return 0.6 if str(url or "").startswith("https://") else 0.3
 
 
 def _detect_channel(text: str) -> str:
@@ -265,55 +319,72 @@ def _detect_social(html: str) -> dict:
     return social
 
 
-def _fetch_page(url: str, timeout: int = 8) -> tuple:
+def _fetch_page(url: str, timeout: int = SCRAPE_TIMEOUT) -> tuple:
+    """Fetch a public HTTP(S) page safely (SSRF-protected, size-limited)."""
     try:
-        resp = requests.get(
-            url, timeout=timeout,
+        resp = safe_http_get(
+            url,
+            timeout=timeout,
             headers={"User-Agent": "Mozilla/5.0 (compatible; BuyeraBot/3.0)"},
-            allow_redirects=True,
+            max_bytes=2 * 1024 * 1024,
         )
         if resp.status_code != 200:
-            return "", ""
+            return "", "", ""
         html = resp.text
         soup = BeautifulSoup(html, "html.parser")
         for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
             tag.decompose()
-        return soup.get_text(separator=" ", strip=True)[:6000], html[:30000]
-    except Exception:
-        return "", ""
+        return soup.get_text(separator=" ", strip=True)[:6000], html[:30000], str(resp.url)
+    except Exception as exc:
+        logger.debug("Skipped/failed page fetch for %s: %s", url, exc)
+        return "", "", ""
 
 
 def deep_crawl(website: str, query: str = "") -> dict:
-    base     = website.rstrip("/")
-    all_text = ""
-    all_html = ""
-    emails   = set()
-    phones   = set()
+    ok, reason = validate_public_url(website)
+    if not ok:
+        logger.warning("Blocked unsafe crawl URL %r: %s", website, reason)
+        return {
+            "content": "", "all_html": "", "email": "", "phone": "",
+            "active_website": website, "crawl_provider": "blocked",
+            "scraped_urls": [], "social_links": {}, "blocked_reason": reason,
+        }
 
-    # Firecrawl first: handles JavaScript-rendered pages and returns clean content.
-    # If the API key is missing or the request fails, retain the existing crawlers as fallback.
+    base         = website.rstrip("/")
+    all_text     = ""
+    all_html     = ""
+    emails       = set()
+    phones       = set()
+    scraped_urls: list[str] = []
+
+    # 1. Firecrawl first (JS-rendered pages, clean markdown/HTML)
     firecrawl_ok = False
     try:
-        firecrawl_data = firecrawl_scrape(website)
+        firecrawl_data = firecrawl_scrape(website, timeout=max(SCRAPE_TIMEOUT, 20))
         if firecrawl_data:
             firecrawl_text = firecrawl_data.get("content", "")
             firecrawl_html = firecrawl_data.get("html", "")
+            page_url = firecrawl_data.get("page_url") or website
             all_text += " " + firecrawl_text
             all_html += firecrawl_html
             emails.update(EMAIL_RE.findall(firecrawl_text))
             phones.update(m.group().strip() for m in PHONE_RE.finditer(firecrawl_text))
             firecrawl_ok = bool(firecrawl_text or firecrawl_html)
             if firecrawl_ok:
-                logger.info("Firecrawl successfully scraped %s", website)
+                scraped_urls.append(page_url)
+                logger.info("Firecrawl successfully scraped %s", page_url)
     except Exception as exc:
         logger.warning("Firecrawl failed for %s: %s — using fallback crawler", website, exc)
 
-    # Keep the Node crawler as a fallback when Firecrawl is unavailable.
+    # 2. Optional Node crawler fallback (only when NODE_CRAWLER_URL is explicitly configured)
     node_ok = False
-    if not firecrawl_ok:
+    if not firecrawl_ok and NODE_CRAWLER_URL:
         try:
-            resp = requests.post(f"{NODE_CRAWLER_URL}/crawl",
-                                 json={"url": website}, timeout=15)
+            resp = requests.post(
+                f"{NODE_CRAWLER_URL}/crawl",
+                json={"url": website},
+                timeout=max(SCRAPE_TIMEOUT, 15),
+            )
             if resp.status_code == 200:
                 d = resp.json()
                 all_text += " " + d.get("content", "")
@@ -322,28 +393,44 @@ def deep_crawl(website: str, query: str = "") -> dict:
                     emails.add(d["email"])
                 if d.get("phone"):
                     phones.add(d["phone"])
-                node_ok = True
-        except Exception:
-            pass
+                for u in (d.get("scraped_urls") or []):
+                    if u and u not in scraped_urls:
+                        scraped_urls.append(u)
+                node_ok = bool(d.get("content") or d.get("html"))
+        except Exception as exc:
+            logger.debug("Node crawler fallback unavailable for %s: %s", website, exc)
 
-    # BS4 still enriches the important sub-pages after the primary crawl.
-    paths = CRAWL_PATHS[1:] if firecrawl_ok else (CRAWL_PATHS[:6] if node_ok else CRAWL_PATHS)
+    # 3. Prioritised BS4 sub-page enrichment within MAX_PAGES_PER_DOMAIN limit
+    remaining_budget = max(0, MAX_PAGES_PER_DOMAIN - len(scraped_urls))
+    if firecrawl_ok:
+        paths = CRAWL_PATHS[1 : 1 + min(remaining_budget, 3)]
+    elif node_ok:
+        paths = CRAWL_PATHS[1 : 1 + min(remaining_budget, 2)]
+    else:
+        paths = CRAWL_PATHS[:MAX_PAGES_PER_DOMAIN]
 
     def _crawl(path):
-        return _fetch_page(base + path if path else base)
+        target = base + path if path else base
+        return _fetch_page(target, timeout=SCRAPE_TIMEOUT)
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        futures = {ex.submit(_crawl, p): p for p in paths}
-        for future in as_completed(futures, timeout=25):
+    if paths:
+        with ThreadPoolExecutor(max_workers=min(MAX_CONCURRENT_SCRAPES, len(paths))) as ex:
+            futures = {ex.submit(_crawl, p): p for p in paths}
             try:
-                text, html = future.result(timeout=10)
-                if text:
-                    all_text += " " + text
-                    all_html += html
-                    for m in EMAIL_RE.finditer(text):
-                        emails.add(m.group())
-                    for m in PHONE_RE.finditer(text):
-                        phones.add(m.group().strip())
+                for future in as_completed(futures, timeout=max(20, SCRAPE_TIMEOUT * 3)):
+                    try:
+                        text, html, final_url = future.result(timeout=SCRAPE_TIMEOUT + 2)
+                        if text:
+                            all_text += " " + text
+                            all_html += html
+                            if final_url and final_url not in scraped_urls:
+                                scraped_urls.append(final_url)
+                            for m in EMAIL_RE.finditer(text):
+                                emails.add(m.group())
+                            for m in PHONE_RE.finditer(text):
+                                phones.add(m.group().strip())
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -352,9 +439,9 @@ def deep_crawl(website: str, query: str = "") -> dict:
 
     clean_emails = [
         e for e in emails
-        if not re.search(r"\.(png|jpg|gif|svg|ico|css|js)$", e, re.I)
+        if not re.search(r"\.(png|jpg|gif|svg|ico|css|js|webp)$", e, re.I)
         and "@" in e and len(e) < 80
-        and not re.search(r"@example|@test|@sample", e, re.I)
+        and not re.search(r"@example|@test|@sample|@sentry|@wixpress", e, re.I)
     ]
     best_email = next(
         (e for e in clean_emails
@@ -378,8 +465,9 @@ def deep_crawl(website: str, query: str = "") -> dict:
         "annual_turnover":    _detect_turnover(all_text),
         "certifications":     _detect_certs(all_text),
         "export_markets":     _detect_exports(all_text),
-        "active_website":     website,
-        "crawl_provider":      "firecrawl" if firecrawl_ok else ("node" if node_ok else "requests"),
+        "active_website":     scraped_urls[0] if scraped_urls else website,
+        "scraped_urls":       scraped_urls,
+        "crawl_provider":     "firecrawl" if firecrawl_ok else ("node" if node_ok else "requests"),
         "linkedin_url":       social.get("linkedin", ""),
         "twitter_url":        social.get("twitter", ""),
         "facebook_url":       social.get("facebook", ""),
@@ -522,61 +610,135 @@ def parallel_enrich(companies: list, query: str = "",
 
 
 def _score(query: str, company: dict) -> dict:
+    """Compute an explainable 0-100 lead score with 5 transparent dimensions:
+
+    - Industry & service relevance:  30%
+    - Business opportunity signals:  25%
+    - Contactability:                20%
+    - Company profile completeness:  15%
+    - Website & source reliability:  10%
+
+    Also populates `final_score` (0.0-1.0) for backward compatibility.
+    """
     try:
         try:
             from .nlp import semantic_similarity, keyword_match_ratio, ai_summary_for_query
         except ImportError:
             from nlp import semantic_similarity, keyword_match_ratio, ai_summary_for_query
     except Exception:
-        # Ultimate fallback if nlp also fails
         company.setdefault("final_score", 0.3)
+        company.setdefault("lead_score_100", 30.0)
         company.setdefault("importance", "low")
         company.setdefault("ai_summary", company.get("snippet", ""))
+        company.setdefault("score_breakdown", {})
         return company
 
-    content  = company.get("content", "") or company.get("snippet", "")
-    website  = company.get("website", "")
+    content = company.get("content", "") or company.get("snippet", "")
     combined = " ".join(filter(None, [
         company.get("company", ""),
         company.get("snippet", ""),
         company.get("ai_summary", ""),
+        company.get("industry_detected", ""),
         content[:3000],
     ]))
 
+    reasons: list[str] = []
+    missing: list[str] = []
+    evidence: list[str] = []
+
+    # 1. Industry & service relevance (30%)
     sem_score = semantic_similarity(query, combined) if combined.strip() else 0.0
-    kw_score  = keyword_match_ratio(query, combined)
-    da_score  = _da_heuristic(website)
+    kw_score = keyword_match_ratio(query, combined)
+    llm_rel_raw = company.get("grok_score")
+    if llm_rel_raw is not None:
+        llm_rel = max(0.0, min(float(llm_rel_raw) / 10.0, 1.0))
+        relevance = round((0.40 * sem_score) + (0.30 * kw_score) + (0.30 * llm_rel), 3)
+        evidence.append(f"AI relevance assessment: {llm_rel_raw}/10 (inference)")
+    else:
+        relevance = round((0.55 * sem_score) + (0.45 * kw_score), 3)
+    if relevance >= 0.6:
+        reasons.append("Strong keyword and topic alignment with search query")
+    elif relevance < 0.25:
+        missing.append("Limited textual alignment with target query")
 
-    contact = round(
-        (0.35 if company.get("email")          else 0.0) +
-        (0.25 if company.get("phone")          else 0.0) +
-        (0.20 if company.get("contact_person") else 0.0) +
-        (0.10 if company.get("linkedin_url")   else 0.0) +
-        (0.05 if company.get("whatsapp_url")   else 0.0) +
-        (0.05 if company.get("instagram_url")  else 0.0),
-        2,
+    # 2. Business opportunity signals (25%)
+    opp = 0.0
+    if company.get("channel_type") in ("Manufacturer", "Importer", "Distributor", "Wholesaler"):
+        opp += 0.30
+        reasons.append(f"Target B2B channel detected ({company['channel_type']})")
+    if company.get("export_markets"):
+        opp += 0.25
+        reasons.append("Export/international trade activity mentioned")
+    if company.get("certifications"):
+        opp += 0.15
+        evidence.append(f"Certifications mentioned on site: {', '.join(str(x) for x in company['certifications'][:4])}")
+    if company.get("compliance_gaps"):
+        opp += 0.20
+        reasons.append("Potential regulatory-service opportunity identified")
+    if company.get("annual_turnover"):
+        opp += 0.10
+        evidence.append(f"Revenue mentioned: {company['annual_turnover']}")
+    if company.get("is_valid_lead") is False:
+        opp = max(0.0, opp - 0.50)
+        missing.append(f"Flagged low relevance: {company.get('rejection_reason') or 'not a clear match'}")
+    opp = round(min(opp, 1.0), 3)
+
+    # 3. Contactability (20%) — presence does NOT imply verification
+    contact = 0.0
+    if company.get("email"):
+        contact += 0.35
+        evidence.append(f"Email found: {company['email']}")
+    else:
+        missing.append("No email address found")
+    if company.get("phone"):
+        contact += 0.20
+        evidence.append(f"Phone listed: {company['phone']}")
+    else:
+        missing.append("No phone number found")
+    if company.get("contact_person"):
+        contact += 0.25
+        reasons.append(f"Named contact found ({company['contact_person']})")
+    else:
+        missing.append("No decision-maker name identified")
+    if company.get("linkedin_url") or company.get("contact_linkedin"):
+        contact += 0.20
+        evidence.append("LinkedIn profile link present")
+    contact = round(min(contact, 1.0), 3)
+
+    # 4. Company profile completeness (15%)
+    profile_fields = [
+        ("industry_detected", "Industry"),
+        ("channel_type", "Channel type"),
+        ("city", "City"),
+        ("country_detected", "Country"),
+        ("company_size", "Company size"),
+        ("incorporation_date", "Incorporation year"),
+        ("products", "Products/services"),
+        ("ai_summary", "Company summary"),
+    ]
+    present_count = sum(1 for k, _ in profile_fields if company.get(k))
+    completeness = round(present_count / len(profile_fields), 3)
+    for k, label in profile_fields:
+        if not company.get(k):
+            missing.append(f"Missing {label.lower()}")
+
+    # 5. Website & source reliability (10%)
+    reliability, rel_reasons = _source_reliability_score(company)
+    evidence.extend(rel_reasons)
+
+    # Weighted 0-100 score
+    score_100 = round(
+        (30.0 * relevance)
+        + (25.0 * opp)
+        + (20.0 * contact)
+        + (15.0 * completeness)
+        + (10.0 * reliability),
+        1,
     )
+    score_100 = max(0.0, min(score_100, 100.0))
+    final = round(score_100 / 100.0, 3)
 
-    bonus = 0.0
-    if company.get("annual_turnover"):    bonus += 0.03
-    if company.get("certifications"):     bonus += 0.02
-    if company.get("export_markets"):     bonus += 0.02
-    if company.get("incorporation_date"): bonus += 0.01
-    if company.get("usp"):                bonus += 0.01
-
-    grok     = float(company.get("grok_score", 5) or 5) / 10.0
-    is_valid = bool(company.get("is_valid_lead", True))
-    if not is_valid:
-        bonus -= 0.15
-
-    final = round(
-        (0.20 * sem_score) + (0.15 * kw_score) + (0.10 * da_score) +
-        (0.30 * contact)   + (0.25 * grok)     + bonus,
-        3,
-    )
-    final = max(0.0, min(final, 1.0))
-
-    importance = "high" if final >= 0.60 else "medium" if final >= 0.38 else "low"
+    importance = "high" if score_100 >= 60 else "medium" if score_100 >= 38 else "low"
 
     if not company.get("ai_summary") and combined.strip():
         try:
@@ -584,20 +746,34 @@ def _score(query: str, company: dict) -> dict:
         except Exception:
             company["ai_summary"] = company.get("snippet", "")
 
+    breakdown = {
+        "industry_relevance":   {"weight": 30, "score": round(relevance * 30, 1), "normalized": relevance},
+        "business_opportunity": {"weight": 25, "score": round(opp * 25, 1), "normalized": opp},
+        "contactability":       {"weight": 20, "score": round(contact * 20, 1), "normalized": contact},
+        "profile_completeness": {"weight": 15, "score": round(completeness * 15, 1), "normalized": completeness},
+        "source_reliability":   {"weight": 10, "score": round(reliability * 10, 1), "normalized": reliability},
+    }
+
     company.update({
-        "semantic_score":  sem_score,
-        "keyword_score":   kw_score,
-        "domain_authority": da_score,
+        "semantic_score":   sem_score,
+        "keyword_score":    kw_score,
+        "domain_authority": reliability,  # replaced TLD heuristic with source reliability
+        "source_reliability": reliability,
         "contact_presence": contact,
-        "final_score":     final,
-        "importance":      importance,
+        "final_score":      final,
+        "lead_score_100":   score_100,
+        "score_breakdown":  breakdown,
+        "score_reasons":    reasons[:6],
+        "missing_info":     missing[:8],
+        "score_evidence":   evidence[:8],
+        "importance":       importance,
     })
     return company
 
 
 def _serp_search(search_query: str, country_filter: str = "",
                  start: int = 0, num: int = 10) -> list:
-    if not SERP_API_KEY:
+    if not SERP_API_KEY or GoogleSearch is None:
         return []
     params = {
         "engine":  "google",
@@ -647,26 +823,30 @@ def google_search(
         generate_search_queries = lambda q, **kw: [q]
 
     search_queries = generate_search_queries(query, country=country_filter, city="", industry="")
-    logger.info("Generated %d search queries for: %s", len(search_queries), query[:60])
+    search_queries = search_queries[:MAX_SERP_QUERIES] or [query]
+    logger.info("Using %d search queries (start=%d) for: %s", len(search_queries), start, query[:60])
 
     seen_domains = set(exclude_domains or [])
     candidates   = []
     pages_scanned = 0
+    base_start   = max(0, int(start))
 
     def _run_query(sq_start):
         sq, s = sq_start
         return _serp_search(sq, country_filter, start=s, num=10)
 
-    # Mix page 1 + page 2 results for diversity
-    query_jobs = []
-    for i, sq in enumerate(search_queries):
-        query_jobs.append((sq, 0))
-        if i < 3:
-            query_jobs.append((sq, 10))
+    # Honour pagination offset (`start`) and cap total SERP API calls strictly
+    query_jobs: list[tuple[str, int]] = []
+    for p in range(max(1, int(max_pages))):
+        offset = base_start + (p * 10)
+        for sq in search_queries:
+            if len(query_jobs) >= MAX_SERP_CALLS_PER_SEARCH:
+                break
+            query_jobs.append((sq, offset))
 
     all_raw = []
-    with ThreadPoolExecutor(max_workers=5) as ex:
-        futures = [ex.submit(_run_query, job) for job in query_jobs[:16]]
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(query_jobs)))) as ex:
+        futures = [ex.submit(_run_query, job) for job in query_jobs]
         for future in as_completed(futures, timeout=30):
             try:
                 results = future.result(timeout=15)
@@ -675,7 +855,7 @@ def google_search(
             except Exception:
                 pass
 
-    logger.info("Total raw SERP results: %d", len(all_raw))
+    logger.info("Total raw SERP results: %d across %d call(s)", len(all_raw), pages_scanned)
 
     for r in all_raw:
         link  = r.get("link", "")
@@ -683,7 +863,7 @@ def google_search(
         if not link or not _is_valid_company_url(link):
             continue
         domain = _domain_from_url(link)
-        if domain in seen_domains:
+        if not domain or domain in seen_domains:
             continue
         seen_domains.add(domain)
         candidates.append({
@@ -694,13 +874,14 @@ def google_search(
         })
 
     logger.info("Unique candidates after filter: %d", len(candidates))
-    candidates = candidates[:max(max_results, 15)]
+    batch_limit = max(1, min(int(max_results), MAX_COMPANIES_PER_BATCH))
+    candidates = candidates[:batch_limit]
 
     if candidates:
         candidates = parallel_enrich(
             candidates, query=query,
             quality_threshold=quality_threshold,
-            max_workers=3,
+            max_workers=MAX_CONCURRENT_SCRAPES,
         )
 
     scored = []
@@ -710,6 +891,7 @@ def google_search(
         except Exception as exc:
             logger.warning("Scoring failed: %s", exc)
             c.setdefault("final_score", 0.0)
+            c.setdefault("lead_score_100", 0.0)
             c.setdefault("importance", "low")
             c.setdefault("ai_summary", c.get("snippet", ""))
             c.setdefault("products", [])
@@ -717,13 +899,16 @@ def google_search(
 
     scored.sort(key=lambda x: x.get("final_score", 0), reverse=True)
 
+    next_start = base_start + (max(1, int(max_pages)) * 10)
+    has_more = len(all_raw) >= 10 and next_start < 100
+
     return {
         "companies":         scored,
-        "next_start":        start + 10,
-        "has_more":          len(all_raw) >= 10,
+        "next_start":        next_start,
+        "has_more":          has_more,
         "pages_scanned":     pages_scanned,
         "effective_country": country_filter,
-        "queries_used":      len(search_queries),
+        "queries_used":      len(query_jobs),
     }
 
 
@@ -737,7 +922,7 @@ def _clean_title(title: str) -> str:
 def linkedin_discovery(query: str, country_filter: str | None = None,
                        trusted_only: bool = False, max_results: int = 5,
                        exclude_domains: set | None = None) -> list:
-    if not SERP_API_KEY:
+    if not SERP_API_KEY or GoogleSearch is None:
         return []
     country_filter = (country_filter or "").strip().lower()
     params = {

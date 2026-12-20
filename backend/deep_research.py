@@ -17,7 +17,14 @@ Sources:
 import re
 import logging
 import requests
-import feedparser
+try:
+    import feedparser
+except ImportError:
+    feedparser = None  # type: ignore
+try:
+    from .security import safe_http_get
+except ImportError:
+    from security import safe_http_get
 from bs4 import BeautifulSoup
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote_plus, urlparse
@@ -38,6 +45,8 @@ TIMEOUT = 10
 
 def _fetch_news(company: str, query: str = "") -> list:
     results = []
+    if feedparser is None:
+        return results
     search  = quote_plus(f'"{company}"')
     url     = f"https://news.google.com/rss/search?q={search}&hl=en-IN&gl=IN&ceid=IN:en"
     try:
@@ -153,10 +162,10 @@ def _fetch_social_media(company: str, website: str = "") -> dict:
         "youtube":   "",
     }
 
-    # If we have the website, scrape social links from it
+    # If we have the website, scrape social links from it safely (SSRF-protected)
     if website:
         try:
-            resp = requests.get(website, headers=HEADERS, timeout=TIMEOUT)
+            resp = safe_http_get(website, headers=HEADERS, timeout=TIMEOUT, max_bytes=2 * 1024 * 1024)
             html = resp.text
 
             patterns = {
@@ -211,6 +220,8 @@ def _fetch_social_media(company: str, website: str = "") -> dict:
 
 def _fetch_job_signals(company: str) -> list:
     results = []
+    if feedparser is None:
+        return results
     try:
         search  = quote_plus(f"{company} jobs hiring")
         url     = f"https://news.google.com/rss/search?q={search}&hl=en-IN"

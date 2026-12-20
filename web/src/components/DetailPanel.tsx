@@ -195,7 +195,7 @@ export function DetailPanel({
       )}
 
       <section className="dp-section">
-        <div className="dp-section-label">Compliance status</div>
+        <div className="dp-section-label">Compliance &amp; registry status</div>
         <div className="dp-badges">
           {gaps.length > 0 ? (
             gaps.map((g) => (
@@ -204,10 +204,45 @@ export function DetailPanel({
               </span>
             ))
           ) : (
-            <span className="badge b-clean">No compliance issues detected</span>
+            <span className="badge b-clean">No unverified registry flags recorded</span>
           )}
         </div>
+        {(lead.bis_status || lead.gst_status || lead.dgft_status || lead.mca_status) && (
+          <div className="small muted" style={{ marginTop: 6 }}>
+            {[
+              lead.bis_status ? `BIS: ${lead.bis_status}` : "",
+              lead.gst_status ? `GST: ${lead.gst_status}` : "",
+              lead.dgft_status ? `DGFT: ${lead.dgft_status}` : "",
+              lead.mca_status ? `MCA: ${lead.mca_status}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </div>
+        )}
       </section>
+
+      {lead.score_breakdown && Object.keys(lead.score_breakdown).length > 0 && (
+        <section className="dp-section">
+          <div className="dp-section-label">
+            Lead score breakdown ({lead.lead_score_100 ?? Math.round(score * 100)}/100)
+          </div>
+          <div className="small">
+            {Object.entries(lead.score_breakdown).map(([k, v]) => (
+              <div key={k} style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                <span>{k.replace(/_/g, " ")}</span>
+                <strong>
+                  {v.score ?? 0}/{v.weight ?? 0}
+                </strong>
+              </div>
+            ))}
+          </div>
+          {Array.isArray(lead.score_reasons) && lead.score_reasons.length > 0 && (
+            <div className="small muted" style={{ marginTop: 6 }}>
+              {lead.score_reasons.slice(0, 3).join(" · ")}
+            </div>
+          )}
+        </section>
+      )}
 
       {certs.length > 0 && (
         <section className="dp-section">

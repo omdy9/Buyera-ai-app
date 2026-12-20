@@ -1,11 +1,14 @@
 import type { FilterState } from "./types";
 
 export const GAP_LABELS: Record<string, string> = {
-  no_bis: "No BIS Licence",
-  no_gst: "No GST Registration",
-  no_iec: "No IEC Code",
-  mca_not_found: "Not Registered (MCA)",
-  mca_inactive: "Company Struck Off",
+  no_bis: "BIS not confirmed (opportunity)",
+  no_gst: "GST not confirmed (verify manually)",
+  no_iec: "IEC not confirmed (opportunity)",
+  bis_not_found: "BIS not found (potential opportunity)",
+  gst_not_found: "GST not found (verify manually)",
+  iec_not_found: "IEC not found (potential opportunity)",
+  mca_not_found: "MCA not found (verify legal name)",
+  mca_inactive: "MCA record appears inactive",
 };
 
 export const ALL_INDUSTRIES = [
@@ -110,7 +113,12 @@ export const ALL_COLUMNS: Record<string, string> = {
   ai_summary: "About the Company",
   products: "Product List",
   mca_company_type: "Company Category",
-  domain_authority: "Website Authority",
+  domain_authority: "Source Reliability",
+  lead_score_100: "Lead Score (0-100)",
+  bis_status: "BIS Lookup Status",
+  gst_status: "GST Lookup Status",
+  dgft_status: "DGFT Lookup Status",
+  mca_status: "MCA Lookup Status",
   searched_query: "Search Query Used",
   created_at: "Date Found",
   annual_turnover: "Annual Turnover / Revenue",

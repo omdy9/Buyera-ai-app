@@ -15,18 +15,20 @@ application.
 
 Required environment variables:
 
+- `APP_ENV` — set to `production` (enforces a strong `TOKEN_SECRET`).
 - `MONGO_URI` — MongoDB connection string.
-- `TOKEN_SECRET` — a unique, long random signing secret. Do not use the
-  development fallback.
+- `TOKEN_SECRET` — a unique, long random signing secret (>= 16 chars).
+- `CORS_ORIGINS` — comma-separated allowed frontend origins (no wildcard `*`).
 - `SERP_API_KEY` — SerpApi key used for Google lead discovery.
 
 Optional variables:
 
+- `JOB_EXECUTION_MODE` — defaults to `worker` on Vercel so jobs are persisted to MongoDB (`search_jobs`) instead of relying on serverless daemon threads. Run `python -m backend.worker` on Render (see `render.yaml`) to process queued jobs durably.
 - `FIRECRAWL_API_KEY` — enables Firecrawl-first company website scraping.
-  When it is missing or a scrape fails, Buyera falls back to its existing
-  Node crawler and requests/BeautifulSoup crawler.
-- `DEEPSEEK_API_KEY`, `GROK_API_KEY`, `OPENROUTER_API_KEY` — configure
-  whichever LLM providers you use.
+- `GROQ_API_KEY`, `GROQ_MODEL` (`openai/gpt-oss-20b`), `GROQ_REASONING_MODEL` (`openai/gpt-oss-120b`), `LLM_PROVIDER=groq`.
+- `DEEPSEEK_API_KEY`, `GROK_API_KEY`, `OPENROUTER_API_KEY` — fallback LLM providers.
+- `NODE_CRAWLER_URL` — URL of the deployed `buyera-node-crawler` web service (optional).
+- `EMAIL_VERIFY_PROVIDER` / `EMAIL_VERIFY_API_KEY`, `PHONE_VERIFY_PROVIDER` / `PHONE_VERIFY_API_KEY` — optional third-party contact verifiers.
 
 ## Important deployment boundary
 

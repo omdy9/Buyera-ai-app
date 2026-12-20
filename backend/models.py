@@ -1,16 +1,7 @@
-from sqlalchemy import Column, Integer, String, Float
-try:
-    from .database import Base
-except ImportError:
-    from database import Base
+"""
+DEPRECATED / UNUSED MODULE — Kept only for historical reference.
 
-class BuyerLead(Base):
-    __tablename__ = "buyer_leads"
-
-    id = Column(Integer, primary_key=True, index=True)
-    text = Column(String)
-    service = Column(String)
-    country = Column(String)
-    urgency = Column(String)
-    budget = Column(Float)
-    score = Column(Float)
+Buyera AI uses MongoDB (see `backend/database.py` and `backend/job_store.py`)
+for all persistence. This legacy SQLAlchemy model is not imported anywhere
+and does not have a corresponding SQLAlchemy `Base` in `database.py`.
+"""
