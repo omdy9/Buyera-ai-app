@@ -34,6 +34,11 @@ _PROVIDERS = {
         "key_env": "DEEPSEEK_API_KEY",
         "model":   os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
     },
+    "groq": {
+        "url":     "https://api.groq.com/openai/v1/chat/completions",
+        "key_env": "GROQ_API_KEY",
+        "model":   os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+    },
     "grok": {
         "url":     "https://api.x.ai/v1/chat/completions",
         "key_env": "GROK_API_KEY",
@@ -79,8 +84,8 @@ def _get_provider(name: str = None) -> tuple[str, dict] | tuple[None, None]:
             return name, cfg
         return None, None
 
-    # Auto-select: prefer deepseek → grok → openrouter
-    for n in ["deepseek", "grok", "openrouter"]:
+    # Auto-select: prefer deepseek → groq → grok → openrouter
+    for n in ["deepseek", "groq", "grok", "openrouter"]:
         if _is_alive(n):
             return n, _PROVIDERS[n]
     return None, None
@@ -101,7 +106,7 @@ def _call_llm(messages: list, provider_name: str = None,
         if provider_name != "openrouter" and _is_alive("openrouter"):
             candidates.append("openrouter")
     else:
-        candidates = [n for n in ["deepseek", "grok", "openrouter"] if _is_alive(n)]
+        candidates = [n for n in ["deepseek", "groq", "grok", "openrouter"] if _is_alive(n)]
 
     if not candidates:
         raise RuntimeError("No LLM provider available (all keys missing or dead)")
@@ -266,8 +271,10 @@ def validate_and_analyse(query: str, company: str, website: str, content: str) -
     if not content or len(content.strip()) < 50:
         return fallback
 
-    # Try Grok first, then OpenRouter
+    # Try Grok first, then Groq, then OpenRouter
     pname, _ = _get_provider("grok")
+    if not pname:
+        pname, _ = _get_provider("groq")
     if not pname:
         pname, _ = _get_provider("openrouter")
     if not pname:

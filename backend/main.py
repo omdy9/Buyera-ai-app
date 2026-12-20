@@ -552,7 +552,7 @@ def test_llm():
         providers_status = get_all_providers()
         working, failed = [], []
 
-        for name in ["deepseek", "grok", "openrouter"]:
+        for name in ["deepseek", "groq", "grok", "openrouter"]:
             pname, cfg = _get_provider(name)
             if not pname:
                 failed.append({"provider": name, "reason": "key missing or marked dead"})

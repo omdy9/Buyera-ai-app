@@ -52,8 +52,10 @@ def generate_search_queries(user_query: str, country: str = "",
         except ImportError:
             from llm import _call_llm, _get_provider
 
-        # Try Grok first, then OpenRouter for query generation
+        # Try Grok first, then Groq, then OpenRouter for query generation
         pname, _ = _get_provider("grok")
+        if not pname:
+            pname, _ = _get_provider("groq")
         if not pname:
             pname, _ = _get_provider("openrouter")
 
