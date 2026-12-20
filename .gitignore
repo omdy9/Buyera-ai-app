@@ -22,3 +22,5 @@ node_modules/
 .vercel/
 .streamlit/secrets.toml
 .DS_Store
+dist/
+web/dist/

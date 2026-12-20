@@ -45,6 +45,16 @@ else:
     )
 
 app = FastAPI(title="Global B2B Lead Discovery API")
+
+from fastapi.middleware.cors import CORSMiddleware
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 logger = logging.getLogger("uvicorn.error")
 
 DEFAULT_BATCH_RESULTS        = 10
