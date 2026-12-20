@@ -504,7 +504,10 @@ def health_check():
         results["llm_providers"] = {"error": str(e)}
 
     try:
-        from database import db
+        try:
+            from .database import db
+        except ImportError:
+            from database import db
         db.command("ping")
         results["mongodb"] = {"status": "connected"}
     except Exception as e:
