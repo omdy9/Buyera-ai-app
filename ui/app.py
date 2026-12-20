@@ -1322,7 +1322,11 @@ if search_clicked:
                 st.session_state.selected_tab   = ""
                 st.rerun()
             else:
-                st.error(f"Search failed: {r.text}")
+                try:
+                    err_detail = r.json().get("detail", r.text)
+                except Exception:
+                    err_detail = r.text
+                st.error(f"Search failed: {err_detail}")
         except Exception as e:
             st.error(f"Cannot reach server: {e}")
 
@@ -1411,9 +1415,17 @@ if st.session_state.active_job_id:
                             st.session_state.active_job_id = ""
                             st.rerun()
             else:
-                st.markdown(
-                    f'<div class="banner-success">✅ Search complete — {saved} companies found.</div>',
-                    unsafe_allow_html=True)
+                if status.get("warning"):
+                    st.warning(status["warning"])
+                if saved > 0:
+                    st.markdown(
+                        f'<div class="banner-success">✅ Search complete — {saved} companies found ({pages} pages scanned).</div>',
+                        unsafe_allow_html=True)
+                else:
+                    st.warning(
+                        f"Search completed with 0 companies found ({pages} pages scanned). "
+                        "Try broadening your query or checking backend search configuration."
+                    )
                 st.session_state.active_job_id = ""
 
         elif sv == "failed":

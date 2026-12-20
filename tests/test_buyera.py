@@ -217,6 +217,7 @@ class TestDiscoveryPagination(unittest.TestCase):
             ]
 
         with patch.object(scraper_google, "SERP_API_KEY", "fake"), \
+             patch.object(scraper_google, "GoogleSearch", MagicMock()), \
              patch.object(scraper_google, "_serp_search", side_effect=fake_serp), \
              patch.object(scraper_google, "parallel_enrich", side_effect=lambda c, **kw: c):
             res = scraper_google.google_search("led manufacturer", max_results=5, start=20, max_pages=1)
@@ -224,8 +225,90 @@ class TestDiscoveryPagination(unittest.TestCase):
         self.assertTrue(seen_starts)
         self.assertTrue(all(s == 20 for s in seen_starts))
         self.assertEqual(res["next_start"], 30)
+        self.assertEqual(res["error"], "")
+        self.assertEqual(res["pages_scanned"], len(seen_starts))
+        self.assertEqual(res["candidates_found"], 2)
+        self.assertEqual(res["queries_used"], len(seen_starts))
         domains = [c["domain"] for c in res["companies"]]
         self.assertEqual(len(domains), len(set(domains)))
+
+    def test_missing_serp_api_key_reports_clear_error(self):
+        with patch.object(scraper_google, "SERP_API_KEY", ""), \
+             patch.dict(os.environ, {"SERP_API_KEY": ""}):
+            res = scraper_google.google_search("electronics manufacturers mumbai")
+        self.assertEqual(res["companies"], [])
+        self.assertEqual(res["pages_scanned"], 0)
+        self.assertFalse(res["has_more"])
+        self.assertIn("SERP_API_KEY", res["error"])
+
+    def test_serp_response_error_raises_and_redacts_key(self):
+        fake_client = MagicMock()
+        fake_client.return_value.get_dict.return_value = {
+            "error": "Invalid API key: secret-key-12345"
+        }
+        with patch.object(scraper_google, "SERP_API_KEY", "secret-key-12345"), \
+             patch.object(scraper_google, "GoogleSearch", fake_client):
+            with self.assertRaises(scraper_google.SerpApiError) as ctx:
+                scraper_google._serp_search("electronics mumbai")
+        self.assertNotIn("secret-key-12345", str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_all_serp_calls_failing_returns_error_not_zero_success(self):
+        with patch.object(scraper_google, "SERP_API_KEY", "fake"), \
+             patch.object(scraper_google, "GoogleSearch", MagicMock()), \
+             patch.object(
+                 scraper_google,
+                 "_serp_search",
+                 side_effect=scraper_google.SerpApiError("SerpApi error: quota exceeded"),
+             ):
+            res = scraper_google.google_search("electronics mumbai")
+        self.assertEqual(res["companies"], [])
+        self.assertEqual(res["pages_scanned"], 0)
+        self.assertFalse(res["has_more"])
+        self.assertGreater(res["serp_errors"], 0)
+        self.assertIn("quota exceeded", res["error"])
+
+    def test_genuine_empty_results_has_no_error_and_counts_pages(self):
+        with patch.object(scraper_google, "SERP_API_KEY", "fake"), \
+             patch.object(scraper_google, "GoogleSearch", MagicMock()), \
+             patch.object(scraper_google, "_serp_search", return_value=[]):
+            res = scraper_google.google_search("very niche nonexistent term xyz")
+        self.assertEqual(res["error"], "")
+        self.assertEqual(res["companies"], [])
+        self.assertEqual(res["candidates_found"], 0)
+        self.assertGreater(res["pages_scanned"], 0)
+        self.assertFalse(res["has_more"])
+
+    def test_run_discovery_raises_on_google_search_error(self):
+        from backend import main as app_main
+        with patch.object(app_main, "_write_search_state"), \
+             patch.object(app_main, "_existing_domains_for_query", return_value=set()), \
+             patch.object(
+                 app_main,
+                 "google_search",
+                 return_value={
+                     "companies": [], "next_start": 0, "has_more": False,
+                     "pages_scanned": 0, "error": "SERP_API_KEY is not configured",
+                 },
+             ):
+            with self.assertRaises(RuntimeError) as ctx:
+                app_main._run_discovery("electronics mumbai", user_id="u1")
+        self.assertIn("SERP_API_KEY", str(ctx.exception))
+
+    def test_search_start_fails_fast_when_serp_key_missing(self):
+        from backend import main as app_main
+        client = TestClient(app_main.app)
+        user = {"user_id": "user_search1", "username": "alice", "role": "user"}
+        with patch.object(auth, "get_user_by_id", return_value=user), \
+             patch.object(scraper_google, "SERP_API_KEY", ""), \
+             patch.dict(os.environ, {"SERP_API_KEY": ""}):
+            resp = client.post(
+                "/search/start",
+                params={"query": "electronics manufacturers mumbai"},
+                headers={"X-User-Token": auth.create_token("user_search1")},
+            )
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn("SERP_API_KEY", resp.json()["detail"])
 
 
 # ---------------------------------------------------------------------------

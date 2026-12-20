@@ -351,11 +351,14 @@ def _run_discovery(
                 "has_more": False, "next_start": next_start, "pages_scanned": 0,
                 "message": "No more pages left for this query."}
 
-    known_domains  = _existing_domains_for_query(query, country_filter, user_id)
-    saved          = 0
-    pages_scanned  = 0
-    linkedin_saved = 0
-    guard          = 0
+    known_domains    = _existing_domains_for_query(query, country_filter, user_id)
+    saved            = 0
+    pages_scanned    = 0
+    queries_used     = 0
+    candidates_found = 0
+    linkedin_saved   = 0
+    warnings: list[str] = []
+    guard            = 0
 
     while has_more and (scan_all_remaining or saved < DEFAULT_BATCH_RESULTS):
         want   = DEFAULT_BATCH_RESULTS if scan_all_remaining else (DEFAULT_BATCH_RESULTS - saved)
@@ -366,10 +369,23 @@ def _run_discovery(
             quality_threshold=quality_threshold,
         )
 
-        companies      = result.get("companies", [])
-        next_start     = int(result.get("next_start", next_start))
-        has_more       = bool(result.get("has_more", False))
-        pages_scanned += int(result.get("pages_scanned", 0))
+        # Never silently convert search errors into a successful 0-result run
+        if result.get("error"):
+            err_msg = str(result["error"])
+            if saved == 0:
+                raise RuntimeError(err_msg)
+            warnings.append(err_msg)
+            has_more = False
+            break
+        if result.get("warning"):
+            warnings.append(str(result["warning"]))
+
+        companies         = result.get("companies", [])
+        next_start        = int(result.get("next_start", next_start))
+        has_more          = bool(result.get("has_more", False))
+        pages_scanned    += int(result.get("pages_scanned", 0))
+        queries_used     += int(result.get("queries_used", 0))
+        candidates_found += int(result.get("candidates_found", len(companies)))
 
         effective_country = (result.get("effective_country", "") or country_filter).strip().lower()
         if not country_filter and effective_country:
@@ -423,15 +439,20 @@ def _run_discovery(
 
     _write_search_state(sk, next_start=next_start, has_more=has_more)
 
-    return {
+    out = {
         "saved": saved, "linkedin_saved": linkedin_saved,
         "saved_total": saved + linkedin_saved,
         "has_more": has_more, "next_start": next_start,
         "pages_scanned": pages_scanned,
+        "queries_used": queries_used,
+        "candidates_found": candidates_found,
         "continue_search": continue_search,
         "scan_all_remaining": scan_all_remaining,
         "country_filter": country_filter, "trusted_only": trusted_only,
     }
+    if warnings:
+        out["warning"] = "; ".join(warnings[:3])
+    return out
 
 
 def _run_discovery_job(job_id: str, query: str, continue_search: bool,
@@ -631,6 +652,23 @@ def start_search(
     query = query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="query is required")
+
+    # Fail fast with a clear configuration error instead of queueing a dead 0-result job
+    try:
+        from .scraper_google import _get_serp_api_key, GoogleSearch as _GS
+    except ImportError:
+        from scraper_google import _get_serp_api_key, GoogleSearch as _GS
+    if not _get_serp_api_key():
+        raise HTTPException(
+            status_code=503,
+            detail="Lead discovery is not configured: SERP_API_KEY is missing on the server.",
+        )
+    if _GS is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Lead discovery dependency missing: google-search-results is not installed on the server.",
+        )
+
     country_filter = (country_filter or "").strip().lower()
     quality_threshold = max(0, min(int(quality_threshold), 3))
     user_id = user["user_id"]

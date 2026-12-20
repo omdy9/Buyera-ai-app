@@ -771,14 +771,38 @@ def _score(query: str, company: dict) -> dict:
     return company
 
 
+class SerpApiError(RuntimeError):
+    """Raised when a SerpApi request fails or is misconfigured."""
+
+
+def _get_serp_api_key() -> str:
+    """Return configured SERP_API_KEY without caching stale empty values."""
+    if SERP_API_KEY and SERP_API_KEY.strip():
+        return SERP_API_KEY.strip()
+    return os.getenv("SERP_API_KEY", "").strip()
+
+
+def _sanitize_serp_message(message: str, api_key: str = "") -> str:
+    """Remove any accidental API key leakage from error messages."""
+    text = str(message or "").strip()
+    if api_key and api_key in text:
+        text = text.replace(api_key, "[REDACTED]")
+    text = re.sub(r"(api_key=)[^&\s]+", r"\1[REDACTED]", text, flags=re.I)
+    return text[:300]
+
+
 def _serp_search(search_query: str, country_filter: str = "",
                  start: int = 0, num: int = 10) -> list:
-    if not SERP_API_KEY or GoogleSearch is None:
-        return []
+    api_key = _get_serp_api_key()
+    if not api_key:
+        raise SerpApiError("SERP_API_KEY is not configured on the backend server.")
+    if GoogleSearch is None:
+        raise SerpApiError("SerpApi client (google-search-results) is not installed on the server.")
+
     params = {
         "engine":  "google",
         "q":       search_query,
-        "api_key": SERP_API_KEY,
+        "api_key": api_key,
         "num":     num,
         "start":   start,
     }
@@ -787,10 +811,21 @@ def _serp_search(search_query: str, country_filter: str = "",
         params["gl"] = gl
     try:
         result = GoogleSearch(params).get_dict()
-        return result.get("organic_results", [])
     except Exception as exc:
-        logger.error("SERP failed for '%s': %s", search_query[:50], exc)
-        return []
+        clean_err = _sanitize_serp_message(str(exc), api_key)
+        logger.error("SERP request exception for '%s': %s", search_query[:50], clean_err)
+        raise SerpApiError(f"SerpApi request failed: {clean_err}") from exc
+
+    if not isinstance(result, dict):
+        raise SerpApiError("SerpApi returned an unexpected non-object response.")
+
+    if result.get("error"):
+        clean_err = _sanitize_serp_message(str(result.get("error")), api_key)
+        logger.error("SERP API error for '%s': %s", search_query[:50], clean_err)
+        raise SerpApiError(f"SerpApi error: {clean_err}")
+
+    organic = result.get("organic_results", [])
+    return organic if isinstance(organic, list) else []
 
 
 def google_search(
@@ -803,11 +838,20 @@ def google_search(
     trusted_only: bool = False,
     quality_threshold: int = 0,
 ) -> dict:
-    if not SERP_API_KEY:
+    api_key = _get_serp_api_key()
+    if not api_key:
         return {
             "companies": [], "next_start": start, "has_more": False,
-            "pages_scanned": 0, "effective_country": country_filter or "",
-            "error": "SERP_API_KEY not configured",
+            "pages_scanned": 0, "queries_used": 0, "candidates_found": 0,
+            "serp_errors": 1, "effective_country": country_filter or "",
+            "error": "SERP_API_KEY is not configured on the backend server.",
+        }
+    if GoogleSearch is None:
+        return {
+            "companies": [], "next_start": start, "has_more": False,
+            "pages_scanned": 0, "queries_used": 0, "candidates_found": 0,
+            "serp_errors": 1, "effective_country": country_filter or "",
+            "error": "SerpApi client (google-search-results) is not installed on the server.",
         }
 
     country_filter = (country_filter or "").strip().lower()
@@ -829,6 +873,7 @@ def google_search(
     seen_domains = set(exclude_domains or [])
     candidates   = []
     pages_scanned = 0
+    serp_errors: list[str] = []
     base_start   = max(0, int(start))
 
     def _run_query(sq_start):
@@ -847,17 +892,42 @@ def google_search(
     all_raw = []
     with ThreadPoolExecutor(max_workers=min(4, max(1, len(query_jobs)))) as ex:
         futures = [ex.submit(_run_query, job) for job in query_jobs]
-        for future in as_completed(futures, timeout=30):
-            try:
-                results = future.result(timeout=15)
-                all_raw.extend(results)
-                pages_scanned += 1
-            except Exception:
-                pass
+        try:
+            for future in as_completed(futures, timeout=30):
+                try:
+                    results = future.result(timeout=15)
+                    all_raw.extend(results)
+                    pages_scanned += 1
+                except Exception as exc:
+                    clean_err = _sanitize_serp_message(str(exc), api_key)
+                    serp_errors.append(clean_err)
+                    logger.warning("SERP query failed: %s", clean_err)
+        except Exception as exc:
+            clean_err = _sanitize_serp_message(str(exc), api_key)
+            serp_errors.append(f"Search timed out: {clean_err}")
+            logger.warning("SERP batch timeout: %s", clean_err)
 
-    logger.info("Total raw SERP results: %d across %d call(s)", len(all_raw), pages_scanned)
+    logger.info(
+        "Total raw SERP results: %d across %d successful call(s), %d failed call(s)",
+        len(all_raw), pages_scanned, len(serp_errors),
+    )
+
+    if pages_scanned == 0 and serp_errors:
+        return {
+            "companies": [],
+            "next_start": base_start,
+            "has_more": False,
+            "pages_scanned": 0,
+            "queries_used": len(query_jobs),
+            "candidates_found": 0,
+            "serp_errors": len(serp_errors),
+            "effective_country": country_filter,
+            "error": serp_errors[0],
+        }
 
     for r in all_raw:
+        if not isinstance(r, dict):
+            continue
         link  = r.get("link", "")
         title = r.get("title", "")
         if not link or not _is_valid_company_url(link):
@@ -873,7 +943,8 @@ def google_search(
             "domain":  domain,
         })
 
-    logger.info("Unique candidates after filter: %d", len(candidates))
+    candidates_found = len(candidates)
+    logger.info("Unique candidates after filter: %d", candidates_found)
     batch_limit = max(1, min(int(max_results), MAX_COMPANIES_PER_BATCH))
     candidates = candidates[:batch_limit]
 
@@ -902,14 +973,20 @@ def google_search(
     next_start = base_start + (max(1, int(max_pages)) * 10)
     has_more = len(all_raw) >= 10 and next_start < 100
 
-    return {
+    out = {
         "companies":         scored,
         "next_start":        next_start,
         "has_more":          has_more,
         "pages_scanned":     pages_scanned,
-        "effective_country": country_filter,
         "queries_used":      len(query_jobs),
+        "candidates_found":  candidates_found,
+        "serp_errors":       len(serp_errors),
+        "effective_country": country_filter,
+        "error":             "",
     }
+    if serp_errors:
+        out["warning"] = f"{len(serp_errors)} of {len(query_jobs)} search call(s) failed: {serp_errors[0]}"
+    return out
 
 
 def _clean_title(title: str) -> str:
@@ -922,13 +999,14 @@ def _clean_title(title: str) -> str:
 def linkedin_discovery(query: str, country_filter: str | None = None,
                        trusted_only: bool = False, max_results: int = 5,
                        exclude_domains: set | None = None) -> list:
-    if not SERP_API_KEY or GoogleSearch is None:
+    api_key = _get_serp_api_key()
+    if not api_key or GoogleSearch is None:
         return []
     country_filter = (country_filter or "").strip().lower()
     params = {
         "engine":  "google",
         "q":       f"{query} site:linkedin.com/in",
-        "api_key": SERP_API_KEY,
+        "api_key": api_key,
         "num":     max_results,
     }
     gl = COUNTRY_GL.get(country_filter, "")
@@ -936,12 +1014,19 @@ def linkedin_discovery(query: str, country_filter: str | None = None,
         params["gl"] = gl
     try:
         results = GoogleSearch(params).get_dict()
+        if isinstance(results, dict) and results.get("error"):
+            logger.warning(
+                "LinkedIn SERP error: %s",
+                _sanitize_serp_message(str(results.get("error")), api_key),
+            )
+            return []
         return [
             {"name": r.get("title", ""), "profile": r.get("link", ""), "snippet": r.get("snippet", "")}
-            for r in results.get("organic_results", [])
+            for r in (results.get("organic_results", []) if isinstance(results, dict) else [])
+            if isinstance(r, dict)
         ]
     except Exception as exc:
-        logger.error("LinkedIn search failed: %s", exc)
+        logger.error("LinkedIn search failed: %s", _sanitize_serp_message(str(exc), api_key))
         return []
 
 
