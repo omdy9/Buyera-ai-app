@@ -41,23 +41,17 @@ Return ONLY valid JSON array of strings:
 def generate_search_queries(user_query: str, country: str = "",
                             city: str = "", industry: str = "") -> list:
     """
-    Generate targeted search queries. Uses Grok or OpenRouter if available,
-    otherwise falls back to rule-based generation.
+    Generate targeted search queries using the configured primary LLM provider
+    (default: Groq), falling back to rule-based generation if unavailable.
     """
     # Fixed import — works in both package mode (backend.llm) and direct mode
     try:
-        # Try relative import first (when running as part of the package)
         try:
             from .llm import _call_llm, _get_provider
         except ImportError:
             from llm import _call_llm, _get_provider
 
-        # Try Grok first, then Groq, then OpenRouter for query generation
-        pname, _ = _get_provider("grok")
-        if not pname:
-            pname, _ = _get_provider("groq")
-        if not pname:
-            pname, _ = _get_provider("openrouter")
+        pname, _ = _get_provider()
 
         if pname:
             context = user_query
@@ -70,7 +64,7 @@ def generate_search_queries(user_query: str, country: str = "",
 
             prompt = _QUERY_GEN_PROMPT.format(user_query=context)
             text   = _call_llm([{"role": "user", "content": prompt}],
-                               provider_name=pname, max_tokens=600, temperature=0.3)
+                               provider_name=pname, max_tokens=700, temperature=0.3)
             arr = re.search(r'\[.*?\]', text, re.DOTALL)
             if arr:
                 queries = json.loads(arr.group())
@@ -148,9 +142,7 @@ def generate_contact_queries(company: str, website: str, industry: str = "") -> 
         except ImportError:
             from llm import _call_llm, _get_provider
 
-        pname, _ = _get_provider("deepseek")
-        if not pname:
-            pname, _ = _get_provider("openrouter")
+        pname, _ = _get_provider()
 
         if pname:
             prompt = f"""Find decision maker contacts for:
@@ -158,7 +150,7 @@ Company: {company}
 Website: {website}
 Generate 3 Google search queries. Return ONLY JSON array: ["q1","q2","q3"]"""
             text = _call_llm([{"role": "user", "content": prompt}],
-                             provider_name=pname, max_tokens=200, temperature=0.2)
+                             provider_name=pname, max_tokens=350, temperature=0.2)
             arr = re.search(r'\[.*?\]', text, re.DOTALL)
             if arr:
                 llm_qs = json.loads(arr.group())

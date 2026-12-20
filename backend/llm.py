@@ -55,31 +55,81 @@ _PROVIDERS: dict[str, dict[str, str]] = {
     "groq": {
         "url": "https://api.groq.com/openai/v1/chat/completions",
         "key_env": "GROQ_API_KEY",
+        "model_env": "GROQ_MODEL",
+        "default_model": "openai/gpt-oss-20b",
+        "reasoning_env": "GROQ_REASONING_MODEL",
+        "default_reasoning": "openai/gpt-oss-120b",
         "model": GROQ_DEFAULT_MODEL,
         "reasoning_model": GROQ_REASONING_MODEL,
     },
     "deepseek": {
         "url": "https://api.deepseek.com/v1/chat/completions",
         "key_env": "DEEPSEEK_API_KEY",
+        "model_env": "DEEPSEEK_MODEL",
+        "default_model": "deepseek-chat",
+        "reasoning_env": "DEEPSEEK_MODEL",
+        "default_reasoning": "deepseek-chat",
         "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
         "reasoning_model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
     },
     "grok": {
         "url": "https://api.x.ai/v1/chat/completions",
         "key_env": "GROK_API_KEY",
+        "model_env": "GROK_MODEL",
+        "default_model": "grok-3-mini",
+        "reasoning_env": "GROK_MODEL",
+        "default_reasoning": "grok-3-mini",
         "model": os.getenv("GROK_MODEL", "grok-3-mini"),
         "reasoning_model": os.getenv("GROK_MODEL", "grok-3-mini"),
     },
     "openrouter": {
         "url": "https://openrouter.ai/api/v1/chat/completions",
         "key_env": "OPENROUTER_API_KEY",
-        "model": os.getenv("LLM_MODEL", "mistralai/mistral-7b-instruct:free"),
-        "reasoning_model": os.getenv("LLM_MODEL", "mistralai/mistral-7b-instruct:free"),
+        "model_env": "OPENROUTER_MODEL",
+        "fallback_model_env": "LLM_MODEL",
+        "default_model": "mistralai/mistral-7b-instruct:free",
+        "reasoning_env": "OPENROUTER_MODEL",
+        "default_reasoning": "mistralai/mistral-7b-instruct:free",
+        "model": os.getenv("OPENROUTER_MODEL") or os.getenv("LLM_MODEL", "mistralai/mistral-7b-instruct:free"),
+        "reasoning_model": os.getenv("OPENROUTER_MODEL") or os.getenv("LLM_MODEL", "mistralai/mistral-7b-instruct:free"),
     },
 }
 
 # Session-level health cache: skip providers returning 401/402/403
 _PROVIDER_DEAD: dict[str, bool] = {}
+# Last sanitized diagnostic info per provider (never contains secrets)
+_PROVIDER_HEALTH: dict[str, dict[str, Any]] = {}
+
+
+def _sanitize_llm_error(message: str, api_key: str = "") -> str:
+    text = str(message or "").strip()
+    if api_key and api_key in text:
+        text = text.replace(api_key, "[REDACTED]")
+    text = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-]+", r"\1[REDACTED]", text, flags=re.I)
+    return text[:240]
+
+
+def _resolve_model(name: str, cfg: dict[str, str], *, complex_task: bool = False) -> str:
+    if complex_task:
+        r_env = cfg.get("reasoning_env", "")
+        if r_env and os.getenv(r_env, "").strip():
+            return os.getenv(r_env, "").strip()
+        if cfg.get("fallback_model_env") and os.getenv(cfg["fallback_model_env"], "").strip():
+            return os.getenv(cfg["fallback_model_env"], "").strip()
+        return cfg.get("default_reasoning") or cfg.get("reasoning_model") or cfg["model"]
+
+    m_env = cfg.get("model_env", "")
+    if m_env and os.getenv(m_env, "").strip():
+        return os.getenv(m_env, "").strip()
+    fb_env = cfg.get("fallback_model_env", "")
+    if fb_env and os.getenv(fb_env, "").strip():
+        return os.getenv(fb_env, "").strip()
+    return cfg.get("default_model") or cfg["model"]
+
+
+def reset_provider_health() -> None:
+    _PROVIDER_DEAD.clear()
+    _PROVIDER_HEALTH.clear()
 
 # Thread-safe token usage & estimated cost tracker
 _USAGE_LOCK = threading.Lock()
@@ -149,18 +199,33 @@ def _is_alive(name: str) -> bool:
     return _has_key(name) and not _PROVIDER_DEAD.get(name, False)
 
 
-def _mark_dead(name: str, status_code: int) -> None:
+def _mark_dead(name: str, status_code: int, reason: str = "") -> None:
     if status_code in (401, 402, 403):
         _PROVIDER_DEAD[name] = True
+        _PROVIDER_HEALTH[name] = {
+            "last_status": status_code,
+            "last_error": reason or f"HTTP {status_code}",
+        }
         logger.warning("Provider '%s' marked dead (HTTP %d) for this session", name, status_code)
 
 
-def _select_model(cfg: dict[str, str], *, model_override: str | None = None, complex_task: bool = False) -> str:
+def _record_error(name: str, status_code: int | None, reason: str) -> None:
+    _PROVIDER_HEALTH[name] = {
+        "last_status": status_code,
+        "last_error": reason,
+    }
+
+
+def _select_model(
+    cfg: dict[str, str],
+    *,
+    provider_name: str = "",
+    model_override: str | None = None,
+    complex_task: bool = False,
+) -> str:
     if model_override:
-        return model_override
-    if complex_task:
-        return cfg.get("reasoning_model") or cfg["model"]
-    return cfg["model"]
+        return model_override.strip()
+    return _resolve_model(provider_name, cfg, complex_task=complex_task)
 
 
 def _get_provider(name: str | None = None) -> tuple[str, dict] | tuple[None, None]:
@@ -219,15 +284,29 @@ def _call_llm_raw(
     """
     candidates = _build_candidates(provider_name)
     if not candidates:
-        raise RuntimeError("No LLM provider available (all keys missing or dead)")
+        any_key = any(_has_key(n) for n in _PROVIDERS)
+        if not any_key:
+            raise RuntimeError(
+                "No LLM provider API key is configured. Set GROQ_API_KEY (recommended) or a fallback provider key."
+            )
+        raise RuntimeError(
+            "All configured LLM providers are currently unavailable (auth, billing, or permission errors)."
+        )
 
     last_exc: Exception | None = None
+    max_attempts = max(1, retries)
     for pname in candidates:
         cfg = _PROVIDERS.get(pname)
         if not cfg or not _is_alive(pname):
             continue
 
-        model = _select_model(cfg, model_override=model_override, complex_task=complex_task)
+        api_key = os.getenv(cfg["key_env"], "").strip()
+        model = _select_model(
+            cfg,
+            provider_name=pname,
+            model_override=model_override,
+            complex_task=complex_task,
+        )
         headers = _headers_for(cfg)
         payload: dict[str, Any] = {
             "model": model,
@@ -239,30 +318,77 @@ def _call_llm_raw(
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice or "auto"
 
-        for attempt in range(max(1, retries)):
+        for attempt in range(max_attempts):
             try:
                 resp = requests.post(cfg["url"], headers=headers, json=payload, timeout=timeout)
-                if resp.status_code in (401, 402, 403):
-                    _mark_dead(pname, resp.status_code)
+                status_code = resp.status_code
+
+                if status_code in (401, 402, 403):
+                    msg = f"HTTP {status_code}: authentication or billing error"
+                    _mark_dead(pname, status_code, msg)
+                    last_exc = RuntimeError(f"{pname}: {msg}")
                     break
+
+                if status_code == 429:
+                    retry_after_raw = (resp.headers or {}).get("Retry-After", "")
+                    try:
+                        wait_s = min(float(retry_after_raw), 5.0)
+                    except (TypeError, ValueError):
+                        wait_s = 1.0 * (attempt + 1)
+                    msg = "HTTP 429: rate limit exceeded"
+                    _record_error(pname, 429, msg)
+                    last_exc = RuntimeError(f"{pname}: {msg}")
+                    logger.warning("LLM %s (%s) rate limited (429), attempt %d/%d", pname, model, attempt + 1, max_attempts)
+                    if attempt < max_attempts - 1:
+                        time.sleep(max(0.1, wait_s))
+                        continue
+                    break
+
+                if status_code == 404:
+                    msg = f"HTTP 404: model '{model}' not found or unavailable"
+                    _record_error(pname, 404, msg)
+                    last_exc = RuntimeError(f"{pname}: {msg}")
+                    logger.warning("LLM %s (%s) HTTP 404 — model unavailable", pname, model)
+                    break
+
+                if status_code >= 500:
+                    msg = f"HTTP {status_code}: provider server error"
+                    _record_error(pname, status_code, msg)
+                    last_exc = RuntimeError(f"{pname}: {msg}")
+                    logger.warning("LLM %s (%s) attempt %d/%d HTTP %d", pname, model, attempt + 1, max_attempts, status_code)
+                    if attempt < max_attempts - 1:
+                        time.sleep(1.0)
+                        continue
+                    break
+
                 resp.raise_for_status()
                 body = resp.json()
+                if not isinstance(body, dict):
+                    raise ValueError(f"Unexpected non-object JSON from {pname}")
                 _record_usage(pname, model, body.get("usage"))
                 choices = body.get("choices") or []
                 if not choices or not isinstance(choices[0], dict):
                     raise ValueError(f"Empty choices from {pname}")
-                msg = choices[0].get("message") or {}
-                return msg, pname, model
+                msg_obj = choices[0].get("message")
+                if not isinstance(msg_obj, dict):
+                    raise ValueError(f"Invalid message payload from {pname}")
+                _PROVIDER_HEALTH[pname] = {"last_status": 200, "last_error": ""}
+                return msg_obj, pname, model
             except requests.HTTPError as exc:
                 code = exc.response.status_code if exc.response is not None else 0
-                _mark_dead(pname, code)
-                last_exc = exc
-                logger.warning("LLM %s (%s) attempt %d/%d HTTP %d", pname, model, attempt + 1, retries, code)
+                clean = _sanitize_llm_error(str(exc), api_key)
+                _mark_dead(pname, code, clean)
+                if code not in (401, 402, 403):
+                    _record_error(pname, code, clean)
+                last_exc = RuntimeError(f"{pname}: {clean}")
+                logger.warning("LLM %s (%s) attempt %d/%d HTTP %d", pname, model, attempt + 1, max_attempts, code)
                 break
             except Exception as exc:
-                last_exc = exc
-                logger.warning("LLM %s (%s) attempt %d/%d failed: %s", pname, model, attempt + 1, retries, exc)
-                if attempt < retries - 1:
+                clean = _sanitize_llm_error(str(exc), api_key)
+                _record_error(pname, None, clean)
+                last_exc = RuntimeError(f"{pname}: {clean}")
+                logger.warning("LLM %s (%s) attempt %d/%d failed: %s", pname, model, attempt + 1, max_attempts, clean)
+                if attempt < max_attempts - 1:
                     time.sleep(1.0)
 
     raise RuntimeError(f"All LLM providers exhausted. Last error: {last_exc}")
@@ -715,13 +841,21 @@ def full_llm_pipeline(query: str, company: str, website: str, content: str) -> d
 # ---------------------------------------------------------------------------
 
 def get_active_provider() -> dict:
+    preferred = os.getenv("LLM_PROVIDER", "groq").strip().lower()
     pname, cfg = _get_provider()
-    if not cfg:
-        return {"provider": "none", "model": "none", "status": "no API key configured"}
+    if not cfg or not pname:
+        any_key = any(_has_key(n) for n in _PROVIDERS)
+        return {
+            "provider": "none",
+            "preferred_provider": preferred,
+            "model": "none",
+            "status": "all configured providers unavailable" if any_key else "no API key configured",
+        }
     return {
         "provider": pname,
-        "model": cfg["model"],
-        "reasoning_model": cfg.get("reasoning_model", cfg["model"]),
+        "preferred_provider": preferred,
+        "model": _resolve_model(pname, cfg, complex_task=False),
+        "reasoning_model": _resolve_model(pname, cfg, complex_task=True),
         "url": cfg["url"],
         "status": "active",
     }
@@ -732,12 +866,15 @@ def get_all_providers() -> dict:
     for name, cfg in _PROVIDERS.items():
         key = os.getenv(cfg["key_env"], "").strip()
         dead = _PROVIDER_DEAD.get(name, False)
+        health = _PROVIDER_HEALTH.get(name, {})
         result[name] = {
             "available": bool(key) and not dead,
             "key_set": bool(key),
             "dead": dead,
-            "model": cfg["model"],
-            "reasoning_model": cfg.get("reasoning_model", cfg["model"]),
+            "model": _resolve_model(name, cfg, complex_task=False),
+            "reasoning_model": _resolve_model(name, cfg, complex_task=True),
+            "last_status": health.get("last_status"),
+            "last_error": health.get("last_error", ""),
         }
     return result
 

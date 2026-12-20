@@ -397,6 +397,111 @@ class TestLLMAndTools(unittest.TestCase):
         with self.assertRaises(ValueError):
             ai_tools.execute_tool("exec_shell", {"cmd": "ls"})
 
+    def test_dynamic_groq_model_and_provider_health(self):
+        llm.reset_provider_health()
+        env = {
+            "LLM_PROVIDER": "groq",
+            "GROQ_API_KEY": "gsk_super_secret_test",
+            "GROQ_MODEL": "qwen/qwen3.8-27b",
+            "DEEPSEEK_API_KEY": "",
+            "GROK_API_KEY": "",
+            "OPENROUTER_API_KEY": "",
+        }
+        with patch.dict(os.environ, env):
+            active = llm.get_active_provider()
+            all_p = llm.get_all_providers()
+        self.assertEqual(active["provider"], "groq")
+        self.assertEqual(active["model"], "qwen/qwen3.8-27b")
+        self.assertNotIn("gsk_super_secret_test", json.dumps(all_p))
+        self.assertTrue(all_p["groq"]["available"])
+        self.assertFalse(all_p["deepseek"]["available"])
+
+    def test_rate_limit_429_retries_and_falls_back(self):
+        llm.reset_provider_health()
+        attempts = []
+
+        def fake_post(url, headers=None, json=None, timeout=30):
+            attempts.append(url)
+            resp = MagicMock()
+            if "groq.com" in url:
+                resp.status_code = 429
+                resp.headers = {"Retry-After": "0.1"}
+                return resp
+            resp.status_code = 200
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {
+                "choices": [{"message": {"content": "from fallback"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            }
+            return resp
+
+        env = {
+            "LLM_PROVIDER": "groq",
+            "GROQ_API_KEY": "gsk_test",
+            "OPENROUTER_API_KEY": "or_test",
+            "DEEPSEEK_API_KEY": "",
+            "GROK_API_KEY": "",
+        }
+        with patch.dict(os.environ, env), \
+             patch.object(llm.requests, "post", side_effect=fake_post), \
+             patch.object(llm.time, "sleep"):
+            out = llm._call_llm([{"role": "user", "content": "hi"}], retries=2)
+        self.assertEqual(out, "from fallback")
+        self.assertEqual(sum("groq.com" in u for u in attempts), 2)
+        self.assertEqual(llm._PROVIDER_HEALTH["groq"]["last_status"], 429)
+
+    def test_404_model_error_recorded_and_falls_back(self):
+        llm.reset_provider_health()
+
+        def fake_post(url, headers=None, json=None, timeout=30):
+            resp = MagicMock()
+            if "openrouter.ai" in url:
+                resp.status_code = 404
+                return resp
+            resp.status_code = 200
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {
+                "choices": [{"message": {"content": "groq ok"}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+            }
+            return resp
+
+        env = {
+            "LLM_PROVIDER": "openrouter",
+            "OPENROUTER_API_KEY": "or_test",
+            "OPENROUTER_MODEL": "retired/model",
+            "GROQ_API_KEY": "gsk_test",
+            "DEEPSEEK_API_KEY": "",
+            "GROK_API_KEY": "",
+        }
+        with patch.dict(os.environ, env), patch.object(llm.requests, "post", side_effect=fake_post):
+            out = llm._call_llm([{"role": "user", "content": "hi"}], retries=1)
+        self.assertEqual(out, "groq ok")
+        self.assertEqual(llm._PROVIDER_HEALTH["openrouter"]["last_status"], 404)
+        self.assertIn("retired/model", llm._PROVIDER_HEALTH["openrouter"]["last_error"])
+
+    def test_missing_all_keys_gives_clear_error(self):
+        llm.reset_provider_health()
+        env = {"GROQ_API_KEY": "", "DEEPSEEK_API_KEY": "", "GROK_API_KEY": "", "OPENROUTER_API_KEY": ""}
+        with patch.dict(os.environ, env):
+            active = llm.get_active_provider()
+            with self.assertRaises(RuntimeError) as ctx:
+                llm._call_llm([{"role": "user", "content": "hi"}])
+        self.assertEqual(active["provider"], "none")
+        self.assertIn("GROQ_API_KEY", str(ctx.exception))
+
+    def test_sanitize_llm_error_redacts_secrets(self):
+        raw = "Failed with Bearer gsk_secret123 and key gsk_secret123"
+        clean = llm._sanitize_llm_error(raw, "gsk_secret123")
+        self.assertNotIn("gsk_secret123", clean)
+        self.assertIn("[REDACTED]", clean)
+
+    def test_search_strategy_falls_back_when_llm_unavailable(self):
+        from backend import search_strategy
+        with patch.object(llm, "_get_provider", return_value=(None, None)):
+            qs = search_strategy.generate_search_queries("LED manufacturers", country="india")
+        self.assertGreaterEqual(len(qs), 3)
+
 
 # ---------------------------------------------------------------------------
 # 7. Honest Contact Verification
